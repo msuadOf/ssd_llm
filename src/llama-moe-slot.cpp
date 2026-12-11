@@ -26,11 +26,16 @@
 #include <unordered_map>
 #include <vector>
 
+#include <cerrno>
+
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h>
+#include <sys/stat.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #endif
@@ -501,6 +506,7 @@ struct llama_moe_slot_runtime::impl {
     struct layer_state {
         bool enabled = false;
         bool pack_ok = false;
+        bool host_addressable = true;
         int32_t window_start = 0;   // 本层 decode 窗口的起始 slot（0 表示未启用窗口）
         /// 本层窗口的**总宽度**（缓存区 c_il + 预读暂存区 K）。各层可不同 ——
         /// 见 llama_model::moe_layer_windows()：热层给大、冷层给小。
@@ -579,6 +585,122 @@ struct llama_moe_slot_runtime::impl {
         std::atomic<uint64_t> n_miss{0};
         std::atomic<uint64_t> n_bytes{0};
         std::atomic<int64_t>  pread_ns{0};
+        std::atomic<int64_t>  h2d_ns{0};
+    };
+
+    struct expert_fd {
+        int fd_buffered = -1;
+        int fd_direct   = -1;
+        size_t direct_align = 4096;
+        size_t file_size    = 0;
+        bool direct_failed  = false;
+    };
+
+    // 64 KiB 对齐的 Pinned Host 暂存池：同时服务独立显存 GPU（如 NVIDIA CUDA 的
+    // Pinned Host -> Device DMA 上传）与 Linux O_DIRECT 块对齐读取（绕过 32B GGUF 对齐限制）。
+    struct pinned_stage_pool {
+        static constexpr size_t kAlign = 65536;
+
+        ggml_backend_buffer_ptr host_buf;
+        void * fallback_raw = nullptr;
+        uint8_t * aligned_base = nullptr;
+        size_t slot_stride = 0;
+        int n_slots = 0;
+        bool is_pinned = false;
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::vector<int> free_list;
+
+        static size_t align_up(size_t v, size_t a) {
+            return (v + a - 1) & ~(a - 1);
+        }
+
+        void init(ggml_backend_dev_t stage_dev, size_t max_expert_bytes, int io_threads) {
+            if (aligned_base || max_expert_bytes == 0) {
+                return;
+            }
+            slot_stride = align_up(max_expert_bytes + 2 * kAlign, kAlign);
+            n_slots = std::max(2 * std::max(1, io_threads) + 4, 12);
+            const size_t total = slot_stride * (size_t) n_slots + kAlign;
+
+            if (stage_dev) {
+                if (ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(stage_dev)) {
+                    if (ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(host_buft, total)) {
+                        void * base = ggml_backend_buffer_get_base(buf);
+                        if (base) {
+                            host_buf.reset(buf);
+                            is_pinned = true;
+                            aligned_base = (uint8_t *) align_up((uintptr_t) base, kAlign);
+                        } else {
+                            ggml_backend_buffer_free(buf);
+                        }
+                    }
+                }
+            }
+
+            if (!aligned_base) {
+#ifdef _WIN32
+                fallback_raw = _aligned_malloc(total, kAlign);
+#else
+                if (posix_memalign(&fallback_raw, kAlign, total) != 0) {
+                    fallback_raw = nullptr;
+                }
+#endif
+                if (!fallback_raw) {
+                    throw std::runtime_error("failed to allocate 64 KiB-aligned MoE staging buffer pool");
+                }
+                aligned_base = (uint8_t *) align_up((uintptr_t) fallback_raw, kAlign);
+            }
+
+            free_list.reserve((size_t) n_slots);
+            for (int i = n_slots - 1; i >= 0; --i) {
+                free_list.push_back(i);
+            }
+        }
+
+        ~pinned_stage_pool() {
+            if (fallback_raw) {
+#ifdef _WIN32
+                _aligned_free(fallback_raw);
+#else
+                std::free(fallback_raw);
+#endif
+                fallback_raw = nullptr;
+            }
+        }
+
+        bool ready() const {
+            return aligned_base != nullptr;
+        }
+
+        struct guard {
+            pinned_stage_pool & pool;
+            int idx = -1;
+            uint8_t * ptr = nullptr;
+            size_t capacity = 0;
+
+            explicit guard(pinned_stage_pool & p) : pool(p) {
+                std::unique_lock<std::mutex> lk(pool.mtx);
+                pool.cv.wait(lk, [&] { return !pool.free_list.empty(); });
+                idx = pool.free_list.back();
+                pool.free_list.pop_back();
+                ptr = pool.aligned_base + (size_t) idx * pool.slot_stride;
+                capacity = pool.slot_stride;
+            }
+
+            ~guard() {
+                if (idx >= 0) {
+                    {
+                        std::lock_guard<std::mutex> lk(pool.mtx);
+                        pool.free_list.push_back(idx);
+                    }
+                    pool.cv.notify_one();
+                }
+            }
+
+            guard(const guard &) = delete;
+            guard & operator=(const guard &) = delete;
+        };
     };
 
     /// 每层「下一步预测会用到的专家」列表，由上一层 arm() 写入、本层 process() 消费。
@@ -690,29 +812,38 @@ struct llama_moe_slot_runtime::impl {
                 }
             }
         }
-        // Experts loading preadv's the packed expert span straight into its slot, which requires both a
-        // packed layout and CPU-addressable slot tensors. Do not guess either, and do not silently fall
-        // back to an upload path: private Metal buffers (non-unified memory) expose tensor->data as a
-        // virtual address that is not writable from the CPU.
-        for (const auto & layer : layers) {
-            if (layer.enabled && !layer.pack_ok) {
-                throw std::runtime_error(
-                    "MoE experts layer is not packed; preadv loading requires gate/up/down contiguous per expert");
+        size_t max_pack_stride = 0;
+        for (auto & layer : layers) {
+            if (!layer.enabled) {
+                continue;
             }
+            if (!layer.pack_ok) {
+                throw std::runtime_error(
+                    "MoE experts layer is not packed; SSD streaming requires gate/up/down contiguous per expert");
+            }
+            max_pack_stride = std::max(max_pack_stride, layer.pack_stride);
+            layer.host_addressable = true;
             for (const auto & b : layer.bindings) {
-                if (!b.tensor->buffer || !ggml_backend_buffer_is_host_addressable(b.tensor->buffer)) {
+                ggml_backend_buffer_t buf = b.tensor->buffer;
+                if (!buf && b.tensor->view_src) {
+                    buf = b.tensor->view_src->buffer;
+                }
+                if (!buf) {
                     throw std::runtime_error(format(
-                        "MoE slot tensor '%s' is not CPU-addressable; preadv loading requires host-visible slots",
+                        "MoE slot tensor '%s' has no allocated backend buffer",
                         ggml_get_name(b.tensor)));
+                }
+                if (!ggml_backend_buffer_is_host_addressable(buf)) {
+                    layer.host_addressable = false;
+                    any_device_upload = true;
+                    if (!stage_dev) {
+                        if (ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf)) {
+                            stage_dev = ggml_backend_buft_get_device(buft);
+                        }
+                    }
                 }
             }
         }
-
-        moe_log("init pack=%s pack_layers=%d/%d bank=%d shared=%s experts=%d io_threads=%d stride0=%zu preadv=on park_window=%s",
-            n_pack_ok == n_enabled && n_enabled > 0 ? "on" : (n_pack_ok > 0 ? "partial" : "off"),
-            n_pack_ok, n_enabled, (int) n_slots, shared_bank ? "on" : "off",
-            (int) n_expert, les_io_threads(), stride0,
-            park_window_enabled() ? "on" : "off");
 
         lookahead.init((int32_t) n_slots, n_expert, last_moe_layer,
             [this](int layer, int expert, int slot, const std::vector<int32_t> & keep) {
@@ -795,6 +926,26 @@ struct llama_moe_slot_runtime::impl {
                         n_dec, (int) decode_window, (int) prefetch_slots, n_dec_pack_ok, n_dec);
             }
         }
+        for (const auto & layer : layers) {
+            if (layer.enabled && layer.dec_pack_ok) {
+                max_pack_stride = std::max(max_pack_stride, layer.dec_pack_stride);
+            }
+        }
+#if defined(__linux__) && defined(O_DIRECT)
+        const bool need_stage_pool = any_device_upload || nocache_mode() != 0 || model.use_direct_io();
+#else
+        const bool need_stage_pool = any_device_upload;
+#endif
+        if (need_stage_pool && max_pack_stride > 0) {
+            stage_pool.init(stage_dev, max_pack_stride, les_io_threads());
+        }
+        moe_log("init pack=%s pack_layers=%d/%d bank=%d shared=%s experts=%d io_threads=%d stride0=%zu transfer=%s stage=%s park_window=%s",
+            n_pack_ok == n_enabled && n_enabled > 0 ? "on" : (n_pack_ok > 0 ? "partial" : "off"),
+            n_pack_ok, n_enabled, (int) n_slots, shared_bank ? "on" : "off",
+            (int) n_expert, les_io_threads(), stride0,
+            any_device_upload ? "staged-h2d" : "preadv-zerocopy",
+            stage_pool.ready() ? (stage_pool.is_pinned ? "pinned-host" : "aligned-host") : "none",
+            park_window_enabled() ? "on" : "off");
         sweep_init();
         prewarm_init();
     }
@@ -1289,9 +1440,19 @@ struct llama_moe_slot_runtime::impl {
         }
         for (const auto & item : fds) {
 #ifdef _WIN32
-            _close(item.second);
+            if (item.second.fd_buffered >= 0) {
+                _close(item.second.fd_buffered);
+            }
+            if (item.second.fd_direct >= 0) {
+                _close(item.second.fd_direct);
+            }
 #else
-            close(item.second);
+            if (item.second.fd_buffered >= 0) {
+                close(item.second.fd_buffered);
+            }
+            if (item.second.fd_direct >= 0) {
+                close(item.second.fd_direct);
+            }
 #endif
         }
     }
@@ -1381,26 +1542,28 @@ struct llama_moe_slot_runtime::impl {
     }
 
     bool experts_nocache_desired() const {
-        const int m = nocache_mode();
-        return m < 0 ? want_nocache.load(std::memory_order_relaxed) : m != 0;
+        const char * e = std::getenv("LLAMA_MOE_F_NOCACHE");
+        if (e && *e) {
+            const int m = nocache_mode();
+            return m < 0 ? want_nocache.load(std::memory_order_relaxed) : m != 0;
+        }
+        return model.use_direct_io();
     }
 
-    /// 把已打开的 experts fd 的 F_NOCACHE 拨到 `on`。只改缓存行为，不动数据。
+    /// 把已打开的 experts fd 的缓存绕过策略拨到 `on`（macOS 走 F_NOCACHE，Linux 走 O_DIRECT fd 切换）。
     void apply_experts_nocache(bool on) {
 #ifdef F_NOCACHE
 #ifndef _WIN32
         std::lock_guard<std::mutex> lock(fd_mutex);
         for (const auto & kv : fds) {
-            if (fcntl(kv.second, F_NOCACHE, on ? 1 : 0) != 0) {
+            if (kv.second.fd_buffered >= 0 && fcntl(kv.second.fd_buffered, F_NOCACHE, on ? 1 : 0) != 0) {
                 moe_log("F_NOCACHE 切换失败: %s", std::strerror(errno));
             }
         }
 #endif
 #else
-        // 平台没有 F_NOCACHE，拨开关无意义，但仍要走完下面的日志逻辑。
         (void) on;
 #endif
-        // 只在每个方向各打一次，避免长会话刷屏。
         static bool logged[2] = { false, false };
         if (!logged[on ? 0 : 1]) {
             logged[on ? 0 : 1] = true;
@@ -1409,45 +1572,92 @@ struct llama_moe_slot_runtime::impl {
         }
     }
 
-    int fd_for(const std::string & path) {
+    static size_t sanitize_direct_align(size_t raw_blksize) {
+        size_t a = 4096;
+        while (a < raw_blksize && a < pinned_stage_pool::kAlign) {
+            a <<= 1;
+        }
+        return a;
+    }
+
+    void resolve_expert_fd(const std::string & path, bool want_direct,
+                           int & out_fd, int & out_fallback_fd,
+                           bool & out_is_direct, size_t & out_align) {
         std::lock_guard<std::mutex> lock(fd_mutex);
-        const auto found = fds.find(path);
-        if (found != fds.end()) {
-            return found->second;
-        }
+        auto & entry = fds[path];
+        if (entry.fd_buffered < 0) {
 #ifdef _WIN32
-        const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+            const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
+            if (fd >= 0) {
+                struct _stat64 st = {};
+                if (_fstat64(fd, &st) == 0 && st.st_size > 0) {
+                    entry.file_size = (size_t) st.st_size;
+                }
+            }
 #else
-        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
 #ifdef F_NOCACHE
-        if (experts_nocache_desired() && fcntl(fd, F_NOCACHE, 1) != 0) {
-            moe_log("F_NOCACHE 设置失败: %s", std::strerror(errno));
-        }
+                if (experts_nocache_desired() && fcntl(fd, F_NOCACHE, 1) != 0) {
+                    moe_log("F_NOCACHE 设置失败: %s", std::strerror(errno));
+                }
 #endif
+                struct stat st = {};
+                if (fstat(fd, &st) == 0) {
+                    if (st.st_size > 0) {
+                        entry.file_size = (size_t) st.st_size;
+                    }
+                    if (st.st_blksize > 0) {
+                        entry.direct_align = sanitize_direct_align((size_t) st.st_blksize);
+                    }
+                }
+            }
 #endif
-        if (fd < 0) {
-            throw std::runtime_error(format("failed to open MoE experts file '%s': %s", path.c_str(), std::strerror(errno)));
+            if (fd < 0) {
+                fds.erase(path);
+                throw std::runtime_error(format(
+                    "failed to open MoE experts file '%s': %s", path.c_str(), std::strerror(errno)));
+            }
+            entry.fd_buffered = fd;
         }
-        fds.emplace(path, fd);
-        return fd;
+
+        out_fallback_fd = entry.fd_buffered;
+        out_align = entry.direct_align;
+        out_is_direct = false;
+        out_fd = entry.fd_buffered;
+
+#if defined(__linux__) && defined(O_DIRECT)
+        if (want_direct && !entry.direct_failed && stage_pool.ready()) {
+            if (entry.fd_direct < 0) {
+                const int dfd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+                if (dfd < 0) {
+                    entry.direct_failed = true;
+                    moe_log("O_DIRECT 打开 '%s' 失败 (%s)，自动回退至 buffered pread（请确保模型位于本地磁盘而非 tmpfs/FUSE）",
+                            path.c_str(), std::strerror(errno));
+                } else {
+                    entry.fd_direct = dfd;
+                    moe_log("O_DIRECT 已启用: '%s' (align=%zu)", path.c_str(), entry.direct_align);
+                }
+            }
+            if (entry.fd_direct >= 0) {
+                out_fd = entry.fd_direct;
+                out_is_direct = true;
+            }
+        }
+#else
+        (void) want_direct;
+#endif
     }
 
     // read one contiguous file span into several disjoint buffers, adjusting the iovecs on partial reads
     void readv_span(int fd, size_t offset, struct iovec * iov, int niov) {
-        {
-            size_t n = 0;
-            for (int i = 0; i < niov; ++i) {
-                n += iov[i].iov_len;
-            }
-            // 唯一能给出「完整 I/O」的埋点：主路径和预读 worker 都走这里。
-            // 只看 decode 行里的 bytes= 会漏掉预读读的字节（实测那是大头）。
-            io_bytes_all.fetch_add(n, std::memory_order_relaxed);
-            io_calls_all.fetch_add(1, std::memory_order_relaxed);
-        }
         size_t total = 0;
         for (int i = 0; i < niov; ++i) {
             total += iov[i].iov_len;
         }
+        io_bytes_all.fetch_add(total, std::memory_order_relaxed);
+        io_calls_all.fetch_add(1, std::memory_order_relaxed);
+
         size_t done = 0;
         while (done < total) {
             struct iovec cur[8];
@@ -1483,23 +1693,76 @@ struct llama_moe_slot_runtime::impl {
         }
     }
 
-    // Reads the packed gate|up|down span (one contiguous run in the experts) with a single preadv,
-    // writing each family straight into its own slot. One syscall, one write per byte: no staging
-    // buffer and no second copy into the device buffer.
+    // 连续区间对齐读（服务独立显存 Pinned Staging 或 Linux O_DIRECT）。
+    // request_len 为按块向上取整后的读取长度，required_len 为该专家真实需要的有效字节数（处理文件尾部不足一整块的情况）。
+    void pread_staged_span(const std::string & path, int fd, int fallback_fd, bool is_direct,
+                           size_t offset, uint8_t * dst, size_t request_len, size_t required_len,
+                           size_t logical_bytes) {
+        io_bytes_all.fetch_add(logical_bytes, std::memory_order_relaxed);
+        io_calls_all.fetch_add(1, std::memory_order_relaxed);
+
+        auto do_pread = [&](int active_fd, size_t target_len, size_t must_have, bool allow_direct_fallback) -> bool {
+            size_t done = 0;
+            while (done < target_len) {
+#ifdef _WIN32
+                std::lock_guard<std::mutex> lock(io_mutex);
+                if (_lseeki64(active_fd, (int64_t) (offset + done), SEEK_SET) < 0) {
+                    throw std::runtime_error("failed to seek MoE experts");
+                }
+                const ssize_t result = _read(active_fd, dst + done, (unsigned int) (target_len - done));
+#else
+                const ssize_t result = pread(active_fd, dst + done, target_len - done, (off_t) (offset + done));
+#endif
+                if (result < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (result < 0) {
+                    if (allow_direct_fallback && (errno == EINVAL || errno == EIO || errno == EOPNOTSUPP)) {
+                        return false;
+                    }
+                    throw std::runtime_error(format(
+                        "failed to pread MoE experts '%s' at offset %zu: %s",
+                        path.c_str(), offset + done, std::strerror(errno)));
+                }
+                if (result == 0) {
+                    if (done >= must_have) {
+                        return true;
+                    }
+                    if (allow_direct_fallback) {
+                        return false;
+                    }
+                    throw std::runtime_error(format(
+                        "unexpected EOF reading MoE experts '%s' at offset %zu", path.c_str(), offset + done));
+                }
+                done += (size_t) result;
+                if (allow_direct_fallback && (done & 4095) != 0 && done >= must_have) {
+                    // 文件末尾非 4 KiB 整块短读，有效专家字节已完整拿到。
+                    return true;
+                }
+            }
+            return true;
+        };
+
+        if (is_direct) {
+            if (!do_pread(fd, request_len, required_len, true)) {
+                static std::atomic<bool> logged_fallback{false};
+                if (!logged_fallback.exchange(true, std::memory_order_relaxed)) {
+                    moe_log("O_DIRECT pread 在偏移 %zu 回退至 buffered pread（可能遇到未对齐尾部或文件系统限制）", offset);
+                }
+                do_pread(fallback_fd, required_len, required_len, false);
+            }
+            return;
+        }
+
+        do_pread(fd, required_len, required_len, false);
+    }
+
+    // Reads the packed gate|up|down span (one contiguous run in the experts).
+    // - Host-addressable UMA (e.g. Apple Metal) without Linux O_DIRECT: zero-copy single preadv straight into slot tensors.
+    // - Discrete GPU VRAM (e.g. NVIDIA CUDA) or Linux O_DIRECT: single aligned pread into 64 KiB-aligned Pinned Host
+    //   Staging Pool, followed by asynchronous-capable ggml_backend_tensor_set (cudaMemcpyAsync on cudaStreamPerThread).
     int64_t read_expert_directv(const layer_state & state, int32_t expert, int32_t slot,
                                 bool window_mode = false) {
-        // 诊断：LLAMA_MOE_SKIP_READ=1 时走完所有记账但不真读盘。
-        //
-        // 目的是把「CPU 段 + 每层往返」的成本和「真读盘」的成本分开：
-        //   step(真实) - step(空读) = I/O 落在关键路径上的部分
-        //   step(空读) - 常驻基线     = 结构开销（40 次 GPU/CPU 往返 + 调度）
-        // 输出会是错的（专家内容是垃圾），只用来看时间。
-        // 诊断三态，用来把「读」与「写进 GPU 缓冲区」分开：
-        //   0（默认）正常：preadv 直接写进 slot 张量（GPU 可见）
-        //   1 dummy   ：preadv 读进一块 scratch —— 同样的 I/O，但不碰 GPU 缓冲区
-        //   2 skip    ：完全不读
-        // 判定：若 0 >> 1 ≈ 2 → 成本在「写 GPU 缓冲区」（缓存行失效）；
-        //       若 0 ≈ 1 >> 2 → 单纯是 I/O 本身。
         static const int mode = [] {
             const char * d = std::getenv("LLAMA_MOE_DUMMY_READ");
             if (d && *d && *d != '0') return 1;
@@ -1508,57 +1771,34 @@ struct llama_moe_slot_runtime::impl {
             return 0;
         }();
 
-        // decode 阶段读进**本层自己的窗口张量**（base 上的 view），prefill 读进共享那段。
-        // 两套的张量、文件偏移、步长都不同，所以整组一起切。
         const std::vector<binding> & bindings = window_mode ? state.dec_bindings   : state.bindings;
         const std::vector<size_t>  & order    = window_mode ? state.dec_pack_order : state.pack_order;
         const std::string          & path     = window_mode ? state.dec_pack_path : state.pack_path;
         const size_t base   = window_mode ? state.dec_pack_base   : state.pack_base;
         const size_t stride = window_mode ? state.dec_pack_stride : state.pack_stride;
 
-        struct iovec iov[8];
         const int n = (int) order.size();
         if (n <= 0 || n > 8) {
-            throw std::runtime_error("invalid MoE packed family count for preadv");
+            throw std::runtime_error("invalid MoE packed family count");
         }
+
         size_t nbytes = 0;
         size_t max_exp = 0;
+        size_t span_rel_end = 0;
         for (int i = 0; i < n; ++i) {
-            max_exp = std::max(max_exp, bindings[order[(size_t) i]].entry->bytes_per_expert);
+            const binding & b = bindings[order[(size_t) i]];
+            const size_t fam_rel = b.entry->offset - base;
+            const size_t fam_len = b.entry->bytes_per_expert;
+            nbytes += fam_len;
+            max_exp = std::max(max_exp, fam_len);
+            span_rel_end = std::max(span_rel_end, fam_rel + fam_len);
         }
-        if (mode == 1) {
-            // dummy：读进一块常驻 scratch（不碰 GPU 缓冲区）。同样是真读盘，
-            // 所以 I/O 量与正常模式一致，差别只有「数据落到哪里」。
-            static std::vector<uint8_t> scratch;
-            if (scratch.size() < max_exp) {
-                scratch.resize(max_exp);
-            }
-            for (int i = 0; i < n; ++i) {
-                const binding & b = bindings[order[(size_t) i]];
-                iov[i].iov_base = scratch.data();
-                iov[i].iov_len  = b.entry->bytes_per_expert;
-                nbytes += b.entry->bytes_per_expert;
-            }
-        } else {
-            for (int i = 0; i < n; ++i) {
-                const binding & b = bindings[order[(size_t) i]];
-                iov[i].iov_base = (uint8_t *) b.tensor->data + (size_t) slot * b.entry->bytes_per_expert;
-                iov[i].iov_len  = b.entry->bytes_per_expert;
-                nbytes += b.entry->bytes_per_expert;
-            }
-        }
-        const int fd = fd_for(path);
-        const size_t offset = base + (size_t) expert * stride;
 
         if (mode == 2) {
-            // 记账照做（让上层以为读成功了），但不落盘 —— 用于隔离 I/O 与结构开销。
             stats.n_miss.fetch_add(1, std::memory_order_relaxed);
             return 0;
         }
 
-        // LLAMA_MOE_READ_DELAY_US：给每次读加固定延迟。
-        // 用来判断「读时间是否 1:1 落在关键路径上」—— 若总时间按 delay × 读次数
-        // 等量增长，说明读在关键路径上是线性的；若增长更多，说明有放大效应。
         static const int delay_us = [] {
             const char * d = std::getenv("LLAMA_MOE_READ_DELAY_US");
             return d ? std::atoi(d) : 0;
@@ -1567,13 +1807,85 @@ struct llama_moe_slot_runtime::impl {
             std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
         }
 
+        int fd = -1;
+        int fallback_fd = -1;
+        bool is_direct = false;
+        size_t direct_align = 4096;
+        resolve_expert_fd(path, experts_nocache_desired(), fd, fallback_fd, is_direct, direct_align);
+        const size_t offset = base + (size_t) expert * stride;
+
+        // 快路径：UMA 共享内存且非 Linux O_DIRECT，保持零拷贝单次 preadv。
+        if (state.host_addressable && !is_direct) {
+            struct iovec iov[8];
+            if (mode == 1) {
+                thread_local std::vector<uint8_t> scratch;
+                if (scratch.size() < max_exp) {
+                    scratch.resize(max_exp);
+                }
+                for (int i = 0; i < n; ++i) {
+                    const binding & b = bindings[order[(size_t) i]];
+                    iov[i].iov_base = scratch.data();
+                    iov[i].iov_len  = b.entry->bytes_per_expert;
+                }
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    const binding & b = bindings[order[(size_t) i]];
+                    iov[i].iov_base = (uint8_t *) b.tensor->data + (size_t) slot * b.entry->bytes_per_expert;
+                    iov[i].iov_len  = b.entry->bytes_per_expert;
+                }
+            }
+            const int64_t t0 = now_ns();
+            readv_span(fd, offset, iov, n);
+            const int64_t dt = now_ns() - t0;
+            stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
+            stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
+            stats.n_miss.fetch_add(1, std::memory_order_relaxed);
+            return dt;
+        }
+
+        // 独立显存（NVIDIA CUDA 等）或 Linux O_DIRECT 路径：经 64 KiB 对齐 Pinned Host 暂存池读盘并上传。
+        if (!stage_pool.ready()) {
+            throw std::runtime_error("MoE staging pool is not initialized for discrete GPU / O_DIRECT path");
+        }
+        pinned_stage_pool::guard sg(stage_pool);
+        const size_t span_end = offset + span_rel_end;
+        const size_t aligned_off = is_direct ? (offset & ~(direct_align - 1)) : offset;
+        const size_t required_len = span_end - aligned_off;
+        const size_t request_len = is_direct
+            ? pinned_stage_pool::align_up(required_len, direct_align)
+            : required_len;
+        if (request_len > sg.capacity) {
+            throw std::runtime_error(format(
+                "MoE staging slot capacity %zu smaller than required read %zu", sg.capacity, request_len));
+        }
+
         const int64_t t0 = now_ns();
-        readv_span(fd, offset, iov, n);
-        const int64_t dt = now_ns() - t0;
-        stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
+        pread_staged_span(path, fd, fallback_fd, is_direct, aligned_off, sg.ptr, request_len, required_len, nbytes);
+        const int64_t pread_dt = now_ns() - t0;
+        stats.pread_ns.fetch_add(pread_dt, std::memory_order_relaxed);
+
+        int64_t h2d_dt = 0;
+        if (mode == 0) {
+            const uint8_t * expert_src = sg.ptr + (offset - aligned_off);
+            const int64_t t_up = now_ns();
+            for (int i = 0; i < n; ++i) {
+                const binding & b = bindings[order[(size_t) i]];
+                const size_t fam_rel = b.entry->offset - base;
+                const size_t fam_len = b.entry->bytes_per_expert;
+                const uint8_t * fam_src = expert_src + fam_rel;
+                if (state.host_addressable) {
+                    memcpy((uint8_t *) b.tensor->data + (size_t) slot * fam_len, fam_src, fam_len);
+                } else {
+                    ggml_backend_tensor_set(b.tensor, fam_src, (size_t) slot * fam_len, fam_len);
+                }
+            }
+            h2d_dt = now_ns() - t_up;
+            stats.h2d_ns.fetch_add(h2d_dt, std::memory_order_relaxed);
+        }
+
         stats.n_bytes.fetch_add(nbytes, std::memory_order_relaxed);
         stats.n_miss.fetch_add(1, std::memory_order_relaxed);
-        return dt;
+        return pread_dt + h2d_dt;
     }
 
     static const uint8_t * host_data(const ggml_tensor * tensor) {
@@ -1957,17 +2269,28 @@ struct llama_moe_slot_runtime::impl {
             100.0 * syscall_ratio, avg_run);
     }
 
-    void log_io(const char * tag) {        const uint64_t miss = stats.n_miss.load(std::memory_order_relaxed);
+    void log_io(const char * tag) {
+        const uint64_t miss = stats.n_miss.load(std::memory_order_relaxed);
         if (miss == 0) {
             return;
         }
         const int64_t pread_ns = stats.pread_ns.load(std::memory_order_relaxed);
-        const uint64_t bytes = stats.n_bytes.load(std::memory_order_relaxed);
-        moe_log("total[%s]: miss=%llu bytes=%.1f MiB pread=%.0fms",
-            tag,
-            (unsigned long long) miss,
-            mib_of((size_t) bytes),
-            pread_ns / 1e6);
+        const int64_t h2d_ns   = stats.h2d_ns.load(std::memory_order_relaxed);
+        const uint64_t bytes   = stats.n_bytes.load(std::memory_order_relaxed);
+        if (h2d_ns > 0 || any_device_upload) {
+            moe_log("total[%s]: miss=%llu bytes=%.1f MiB pread=%.0fms h2d=%.0fms",
+                tag,
+                (unsigned long long) miss,
+                mib_of((size_t) bytes),
+                pread_ns / 1e6,
+                h2d_ns / 1e6);
+        } else {
+            moe_log("total[%s]: miss=%llu bytes=%.1f MiB pread=%.0fms",
+                tag,
+                (unsigned long long) miss,
+                mib_of((size_t) bytes),
+                pread_ns / 1e6);
+        }
     }
 
     const llama_model & model;
@@ -2025,10 +2348,13 @@ struct llama_moe_slot_runtime::impl {
     run_stats g_runs;   // 整进程累计；process() 只在 ith==0 上跑，单线程，无需原子
     std::vector<layer_state> layers;
     std::vector<map_userdata> userdata;
-    std::unordered_map<std::string, int> fds;
+    std::unordered_map<std::string, expert_fd> fds;
     std::mutex fd_mutex;
     std::mutex io_mutex;
     io_stats stats;
+    pinned_stage_pool stage_pool;
+    bool any_device_upload = false;
+    ggml_backend_dev_t stage_dev = nullptr;
     lookahead_expert_prefetch lookahead;
     ggml_tensor * lookahead_pending = nullptr;
 
@@ -2306,7 +2632,9 @@ void llama_moe_slot_runtime::map_custom_deferred(
         return;
     }
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
-    memcpy(dst->data, a->data, ggml_nbytes(a));
+    std::vector<int32_t> ids;
+    data->runtime->pimpl->read_i32_ids(a, ids);
+    data->runtime->pimpl->write_i32_ids(dst, ids);
     data->runtime->process_deferred(data->layer);
 }
 
@@ -2353,6 +2681,7 @@ llama_moe_slot_runtime::counters llama_moe_slot_runtime::counters_snapshot() con
     c.readids  = pimpl->readids_ns.load(std::memory_order_relaxed);
     c.install  = pimpl->install_ns.load(std::memory_order_relaxed);
     c.writeids = pimpl->writeids_ns.load(std::memory_order_relaxed);
+    c.h2d      = pimpl->stats.h2d_ns.load(std::memory_order_relaxed);
     c.miss     = (int64_t) pimpl->stats.n_miss.load(std::memory_order_relaxed);
     c.bytes    = (int64_t) pimpl->stats.n_bytes.load(std::memory_order_relaxed);
     c.unique   = pimpl->unique_sum.load(std::memory_order_relaxed);
@@ -2387,8 +2716,9 @@ void llama_moe_slot_runtime::map_custom_lookahead_only(
     auto * data = static_cast<llama_moe_slot_runtime::impl::map_userdata *>(userdata);
     auto * p = data->runtime->pimpl.get();
     const int target = data->layer;   // userdata of the *target* layer
-    const int n = (int) pred->ne[0];
-    memcpy(dst->data, pred->data, (size_t) n * sizeof(int32_t));
+    std::vector<int32_t> ids;
+    p->read_i32_ids(pred, ids);
+    p->write_i32_ids(dst, ids);
     if (!p->lookahead.enabled) {
         return;
     }
@@ -2402,8 +2732,6 @@ void llama_moe_slot_runtime::map_custom_lookahead_only(
         return;
     }
     p->ensure_unparked();
-    std::vector<int32_t> ids;
-    p->read_i32_ids(pred, ids);
     p->arm_lookahead(target, ids);
 }
 

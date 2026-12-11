@@ -59,24 +59,25 @@
 - `OLMoE-1B-7B` 在 `--moe-slot-bank 0`（G0）与 `--moe-slot-bank 64` + `LLAMA_MOE_DECODE_WINDOW=1`（流式）下的 greedy 输出 token 序列或 WikiText-2 PPL **逐位/数值一致**（误差小于 `1e-4`）；
 - 拿到 `LLAMA_MOE_F_NOCACHE=1` 下的真实 I/O 耗时分解表与 `pfskip` 实测基线。
 
-## Phase 2：独立显卡（RTX 4090 CUDA）Pinned Staging 异步槽位通道
+## Phase 2：独立显卡（NVIDIA CUDA：4090 / Colab T4・L4・A100・G4・H100）与 Linux `O_DIRECT` 通道（已完成代码落地）
 
-### 目标
-打通 `code/ssd_llm` 在你提供的 **RTX 4090 服务器** 与 **Colab GPU（T4 / A100 / H100）** 上的流式推理能力，使同一套代码既能在 Mac / 手机统一内存上零拷贝跑，也能在 Linux 独立显卡上严格限制 VRAM 槽位预算（例如只给专家留 1.5 GB～4 GB 显存）跑对比实验。
+### 目标与优先级调整
+按最新计划优先打通 **NVIDIA CUDA 全系显卡（RTX 4090 服务器 + Google Colab T4 / L4 / A100 / G4 Blackwell / H100）** 与 **Linux `O_DIRECT`** 流式推理通道（暂不扩展额外模型架构，先把现成支持的 `Qwen3.5/3.6-MoE`、`Qwen4-Exp`、`MiniCPM5-MoE` 在 NV 显卡与 Colab 上跑稳测准）。
 
-### 对照源码修改清单
-1. **步骤 2.1 — 区分 `host_addressable` 与离散显存后端**
-   - **修改文件**：`src/llama-moe-slot.cpp`
-     - 第 `259–266` 行：检查 `ggml_backend_buffer_is_host_addressable(b.tensor->buffer)`。若为 `true` 标记 `host_visible_slots = true`（走原 Metal/UMA 零拷贝 `preadv`）；若为 `false`（如 `GGML_CUDA` 设备显存），标记 `host_visible_slots = false`，通过 `ggml_backend_buft_get_device(ggml_backend_buffer_get_type(b.tensor->buffer))` 获取对应 GPU 设备句柄，并调用 `ggml_backend_dev_host_buffer_type(dev)` 分配一块容量为 `max(les_io_threads() * 2, 16) * max_expert_stride`（约 `24～48 MiB`、4096 字节对齐）的 **CUDA Pinned Host Ring Buffer**。
-2. **步骤 2.2 — 实现 `read_expert_directv` 的 Pinned Read + VRAM Upload 路径**
-   - **修改文件**：`src/llama-moe-slot.cpp:587–670`
-     - 当 `!host_visible_slots` 时，I/O 线程先从 Pinned Ring Buffer 原子申请一个空闲暂存槽 `stage_ptr`，单次 `pread`（天然满足 Linux `O_DIRECT` 4096 对齐！）将磁盘上的连续 `gate|up|down` 专家字节读入 `stage_ptr`；
-     - 随后遍历该层的 3 个 family（或合并 `gate_up` + `down`），调用 `ggml_backend_tensor_set(b.tensor, stage_ptr + b.entry->offset_in_expert, slot * b.entry->bytes_per_expert, b.entry->bytes_per_expert)` 将权重通过 PCIe DMA 拷入 4090 显存槽位，并新增 `h2d_ns` 计时计数器以便剖析 `NVMe pread` vs `PCIe H2D` 各自耗时。
-     - *进阶异步重叠*：为后台预取 worker 绑定独立辅助 `ggml_backend_t`（独立 CUDA Stream），使用 `ggml_backend_tensor_set_async` + `ggml_backend_synchronize` 在 `publish_slot_in_window` 前确保落盘完成，绝不阻塞主计算 Stream 上的当前层 Attention/MoE 核函数！
+### 已落地源码改动清单
+1. **`src/llama-model.h`、`src/llama-model.cpp` & `ggml/src/ggml-cpu/ggml-cpu.cpp`**：
+   - `make_alloc_only_buft` 适配离散 GPU（`!props.caps.buffer_from_host_ptr` 直接返回设备默认 `CUDA` buft，严格满足 `ggml-cuda.cu:1546, 1994` 指针相等断言且绝不落入 `mmap`），并在 `ggml-cpu.cpp` 注册 `"CPU_AllocOnly"` 支持 CPU 回退与混合层卸载；
+   - 修复 `create_tensor_own_alloc` 与 `create_expert_tensor_from_manifest` 的设备解析与实例级 `alloc_only_buft_list` 线程安全问题，公开 `llama_model::use_direct_io()`。
+2. **`src/llama-moe-slot.h` & `src/llama-moe-slot.cpp`**：
+   - 新增 64 KiB 对齐的 `pinned_stage_pool`（优先调用 `ggml_backend_dev_host_buffer_type` 分配 `CUDA_Host` 锁页内存，回退 `posix_memalign`），一举解决 Linux `O_DIRECT` 4 KiB 块对齐要求（克服 `.les.gguf` 32B 对齐限制）与 PCIe Pinned DMA 高速异步上传；
+   - 新增 `expert_fd` 双描述符管理，联动 `LLAMA_MOE_F_NOCACHE` 与 `--direct-io`，对不支持 `O_DIRECT` 的 FUSE/tmpfs 或非整块文件尾自动安全回退；
+   - Apple Metal UMA 保持零拷贝 `preadv` 快路径零退化；离散 GPU 通过 `ggml_backend_tensor_set`（`cudaStreamPerThread` 并发 DMA）上传并独立统计 `h2d` 耗时；
+   - 新增 `scripts/colab_bench.sh` 一键完成 Colab GPU 检测、`/content/drive` 至本地 `/content` 拷贝防坑、CUDA 编译与受限槽位对比评测。
 
-### 阶段验收门槛（Gate 2）
-- 在 RTX 4090 或 Colab T4/A100 Linux 环境下编译 `-DGGML_CUDA=ON` 通过；
-- 开启 `--moe-slot-bank` + `LLAMA_MOE_F_NOCACHE=1`（触发 Linux `O_DIRECT`）推理不再抛 `not CPU-addressable` 异常，且生成输出与 `--moe-slot-bank 0` 一致，`nvidia-smi` 实测显存占用严格被控制在设定的槽位预算内。
+### Colab 计算资源选型分工（配合 Google AI Ultra 内置每月 2,000 CU 额度）
+- **日常 C++ CUDA 流式联调 & 物理突破 15 GB 显存墙演示**：**T4（15 GB，`~1.07 CU/h`）** 或 **L4（22.5 GB，Ada SM89 与 4090 同架构，`~1.54 CU/h`）**；
+- **30B 级模型 `G0` 全显存常驻基线 vs 2～6 GB 受限槽位同卡对比 & Stage B 微调**：**A100 40GB / 80GB（`~5.30 / 6.77 CU/h`）** 或 **G4 RTX PRO 6000 Blackwell（96 GB VRAM + 176 GB RAM，`~8.90–10.05 CU/h`，性价比显著优于 `~18.05 CU/h` 的 H100）**；
+- **防坑铁律**：模型必须拷入 Colab 实例本地 `/content`（约 236 GB ext4 盘）再跑，严禁在 `/content/drive` FUSE 上测 I/O；评测必须开启 `LLAMA_MOE_F_NOCACHE=1` / `--direct-io` 绕过主机大内存 Page Cache。
 
 ## Phase 3：双层无损环形预取队列 + MFlashKV 式 `commit2` 图调度
 

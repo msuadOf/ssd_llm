@@ -66,6 +66,7 @@ public:
         int64_t readids;    // read_i32_ids：从计算后端回读 expert_ids
         int64_t install;    // install_pending：读盘 + 写进 GPU 可见的槽位
         int64_t writeids;   // write_i32_ids：把 slot_ids 写回计算后端
+        int64_t h2d;        // 独立显存后端（如 CUDA）Pinned Host -> Device 上传耗时
         int64_t miss;       // 本次前向真正 miss 的 (行, 专家) 次数（各层累计）
         int64_t bytes;      // 本次前向真正读到的字节（各层累计）
         int64_t unique;     // 本次前向各层专家**并集**大小之和（= 实际要做的 matvec 次数）

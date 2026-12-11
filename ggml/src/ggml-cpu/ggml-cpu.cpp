@@ -648,6 +648,23 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+static ggml_backend_buffer_type_t ggml_backend_cpu_reg_buffer_type_alloc_only(size_t device) {
+    if (device != 0) {
+        return nullptr;
+    }
+
+    static ggml_backend_buffer_type buft = []() {
+        ggml_backend_buffer_type b = *ggml_backend_cpu_buffer_type();
+        b.iface.get_name = [](ggml_backend_buffer_type_t) -> const char * {
+            return "CPU_AllocOnly";
+        };
+        b.device = ggml_backend_cpu_reg_get_device(ggml_backend_cpu_reg(), 0);
+        return b;
+    }();
+
+    return &buft;
+}
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
@@ -659,6 +676,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cpu_get_features;
+    }
+    if (strcmp(name, "ggml_backend_dev_buffer_type_alloc_only") == 0) {
+        return (void *)ggml_backend_cpu_reg_buffer_type_alloc_only;
     }
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cpu_set_abort_callback;

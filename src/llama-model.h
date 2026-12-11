@@ -737,6 +737,7 @@ struct llama_model {
     /// Entry of an LES layout loaded without a slot bank (experts mapped in place); nullptr
     /// when the model has none or the slot runtime streams the experts instead.
     const llama_moe_experts_entry * moe_packed_entry(const char * tensor_name) const;
+    bool use_direct_io() const { return params.use_direct_io; }
 
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;

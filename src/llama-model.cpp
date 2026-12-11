@@ -923,20 +923,30 @@ static buft_list_t make_cpu_buft_list(const std::vector<llama_device> & devices,
 //
 // 后端若不提供，返回 nullptr，调用方回退到默认行为。
 static ggml_backend_buffer_type_t make_alloc_only_buft(ggml_backend_dev_t dev) {
-    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-    if (!reg) {
+    if (!dev) {
         return nullptr;
     }
-    auto fn = (ggml_backend_buffer_type_t (*)(size_t))
-        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_buffer_type_alloc_only");
-    if (!fn) {
-        return nullptr;
-    }
-    for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
-        if (ggml_backend_reg_dev_get(reg, i) == dev) {
-            return fn(i);
+    if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
+        auto fn = (ggml_backend_buffer_type_t (*)(size_t))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_buffer_type_alloc_only");
+        if (fn) {
+            for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+                if (ggml_backend_reg_dev_get(reg, i) == dev) {
+                    return fn(i);
+                }
+            }
         }
     }
+
+    // 独立显存后端（如 NVIDIA CUDA）：props.caps.buffer_from_host_ptr 为 false，
+    // load_tensors 绝不会把默认设备 buft 包进只读 mmap，且直接使用默认设备 buft
+    // 可满足 ggml-cuda 对默认 buft 指针相等的断言，同时绕过不支持 view_src 的 Split buffer。
+    ggml_backend_dev_props props = {};
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.buffer_from_host_ptr) {
+        return ggml_backend_dev_buffer_type(dev);
+    }
+
     return nullptr;
 }
 
@@ -1012,6 +1022,7 @@ struct llama_model::impl {
     /// 每个设备上「张量必须自己分配」的 buft（见 make_alloc_only_buft）。
     /// MoE 专家张量走它，避免被 mmap 的文件映射包住。nullptr = 后端不支持。
     std::map<ggml_backend_dev_t, ggml_backend_buffer_type_t> alloc_only_buft;
+    std::map<ggml_backend_dev_t, buft_list_t> alloc_only_buft_list;
 
     struct layer_dev {
         ggml_backend_dev_t dev;
@@ -1423,12 +1434,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         if (ggml_backend_buffer_type_t buft = make_alloc_only_buft(dev.dev)) {
             pimpl->alloc_only_buft.emplace(dev.dev, buft);
+            pimpl->alloc_only_buft_list[dev.dev] = { { dev.dev, buft } };
         }
     }
 
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (cpu_dev == nullptr) {
         throw std::runtime_error(format("%s: no CPU backend found", __func__));
+    }
+    if (ggml_backend_buffer_type_t cpu_alloc_buft = make_alloc_only_buft(cpu_dev)) {
+        pimpl->alloc_only_buft.emplace(cpu_dev, cpu_alloc_buft);
+        pimpl->alloc_only_buft_list[cpu_dev] = { { cpu_dev, cpu_alloc_buft } };
     }
 
     // calculate the split points
@@ -1844,7 +1860,7 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
     // 所以这个改动对现有路径是透明的。
     ggml_backend_dev_t dev = tn.bid == -1
         ? nullptr
-        : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
+        : pimpl->dev_layer.at(tn.bid).dev;
 
     // 诊断开关：退回「和非专家权重共用一个 buffer」的旧行为，用于 A/B。
     static const bool disabled = [] {
@@ -1852,29 +1868,23 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
         return s && *s && *s != '0';
     }();
 
-    const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
-    if (it == pimpl->alloc_only_buft.end() || disabled) {
+    const auto it = dev ? pimpl->alloc_only_buft_list.find(dev) : pimpl->alloc_only_buft_list.end();
+    if (it == pimpl->alloc_only_buft_list.end() || disabled) {
         return create_tensor(ml, tn, ne, flags);
     }
 
-    static std::map<ggml_backend_dev_t, buft_list_t> lists;
-    buft_list_t & list = lists[dev];
-    if (list.empty()) {
-        list.emplace_back(dev, it->second);
-    }
-
     return ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, &list,
+        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, &it->second,
         tn, ne, flags);
 }
 
 ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, ggml_type type) {
     // gguf 里没有这个专家张量（已剥离），只能用 experts manifest 的形状/类型合成。
-    // 必须放在 alloc_only_buft 上：专家内容是 preadv 运行时写入的，不能被 mmap
+    // 必须放在 alloc_only_buft 上：专家内容是运行时从 SSD 写入/上传的，不能被 mmap
     // 的文件映射包住（见 create_tensor_own_alloc 的说明）。
     ggml_backend_dev_t dev = tn.bid == -1
         ? nullptr
-        : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
+        : pimpl->dev_layer.at(tn.bid).dev;
 
     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
     if (it == pimpl->alloc_only_buft.end()) {

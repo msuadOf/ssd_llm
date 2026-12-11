@@ -85,24 +85,21 @@
 
 ### 3.2 四大 C++ 核心模块改造设计
 
-#### 模块一：全平台 Direct I/O 强化（修复 Page Cache 污染坑）
-- **目标文件**：`src/llama-moe-slot.cpp`（第 `475–585` 行，`nocache_mode`、`fd_for`、`readv_span`）。
-- **设计细节**：
-  1. 在 Linux / Android（`#if defined(__linux__)`）编译分支中为 `fd_for()` 增加 `O_DIRECT` 打开标志（当 `experts_nocache_desired()` 为真时启用；若文件系统如 `tmpfs` 不支持 `O_DIRECT` 返回 `EINVAL`，则自动回退普通 `open` 并打印显著警告日志）。
-  2. `O_DIRECT` 要求文件偏移、读取长度与内存目标地址均满足文件系统逻辑块对齐（通常 `512 B` 或 `4096 B`）：
-     - 文件偏移与单专家长度：`LES` 打包已强制 `REGION_ALIGN = 4096`，且常见量化专家 `bytes_per_expert` 为 32 的倍数；当单 family 长度非 4096 整数倍时，在 `readv_span` 中对整名专家跨度 `[align_down(off, 4096), align_up(off + stride, 4096)]` 读入 4096 对齐的线程局部小缓冲（每线程仅 2 MB `posix_memalign`）再拷入 family 槽位，或者当 `stride % 4096 == 0` 且目标地址 4096 对齐时直接零拷贝 `pread`！
-  3. 联动全局 `--direct-io`（`common/arg.cpp:2270`）与 `LLAMA_MOE_F_NOCACHE`，在基准测试脚本中默认强制 `LLAMA_MOE_F_NOCACHE=1` 并写入日志头部，确保 Mac 与 Linux 实验绝对诚实。
+#### 模块一：全平台 Direct I/O 强化（修复 Page Cache 污染坑，已落地）
+- **目标文件**：`src/llama-model.h`、`src/llama-moe-slot.cpp`（`experts_nocache_desired`、`resolve_expert_fd`、`pread_staged_span`、`read_expert_directv`）。
+- **已验证并落地的实现细节**：
+  1. 联动环境变量 `LLAMA_MOE_F_NOCACHE=0|1|auto` 与全局命令行 `--direct-io`（`model.use_direct_io()`）；在 Linux（`#if defined(__linux__) && defined(O_DIRECT)`）下自动以 `O_RDONLY | O_CLOEXEC | O_DIRECT` 打开专家描述符 `fd_direct`，彻底堵死 Colab / Linux 服务器 `51～177 GB` 大主机内存 Page Cache 虚标 SSD 速度的漏洞；若遇到不支持 `O_DIRECT` 的文件系统（如 `tmpfs` 或 Colab `/content/drive` FUSE 挂载），自动记录告警并无损回退至 `fd_buffered`。
+  2. 解决 `.les.gguf` 的 `LES_TENSOR_ALIGN = 32`（32 字节对齐）与 Linux `O_DIRECT` 块对齐（4096 字节 / `st_blksize`）之间的结构性冲突：通过 **64 KiB 对齐的 Pinned Host 暂存池（`pinned_stage_pool`）**，对外扩对齐区间 `[align_down(offset, align), align_up(span_end, align)]` 执行单次对齐 `pread`（兼容文件末尾非整块短读），再按各专家 family 精确偏移分发写入。
 
-#### 模块二：独立显卡（RTX 4090 CUDA）Pinned Host 环形暂存与异步 H2D 槽位通道
-- **目标文件**：`src/llama-moe-slot.cpp`（第 `259–266` 行初始化检查、第 `587–670` 行 `read_expert_directv`）。
-- **设计细节**：
-  1. 移除第 `259` 行遇到 `!ggml_backend_buffer_is_host_addressable(b.tensor->buffer)` 直接抛异常的硬限制，改为按后端自动分流为两种传输模式：
-     - **`SlotUploadMode::ZERO_COPY_UMA`**（Apple Metal 统一内存、骁龙 Vulkan/OpenCL UMA、CPU）：保留原有 `preadv` 直写 `b.tensor->data` 零拷贝快路径，不增加一丁点开销；
-     - **`SlotUploadMode::PINNED_STAGING_H2D`**（NVIDIA RTX 4090 CUDA、独显 Vulkan/ROCm）：在 `impl` 初始化时通过 `ggml_backend_dev_host_buffer_type(dev)` 申请 `N_RING`（如 `16` 个专家槽位大小，约 `24～32 MiB`）的页锁定主机内存（Pinned Host Buffer，4096 字节对齐，天然兼容 Linux `O_DIRECT`！）。
-  2. 在 `read_expert_directv` 的 `PINNED_STAGING_H2D` 分支中：
-     - I/O 线程用 `pread` 将磁盘上的连续专家块一次性读入 Pinned Ring Slot；
-     - 紧接着按 family 切片调用 `ggml_backend_tensor_set`（一期同步流安全版）及独立拷贝 CUDA Stream 的 `ggml_backend_tensor_set_async` + 事件同步（二期重叠增强版），将专家推入 4090 VRAM 中的 `.dec` 窗口张量。
-     - 借助 PCIe 4.0 x16（`~24 GB/s` 实测 Pinned H2D 带宽，远高于 NVMe 的 `4～7 GB/s`），H2D 耗时仅占单专家约 `0.06 ms`，完全隐藏在后台预取线程内。
+#### 模块二：独立显卡（NVIDIA CUDA：4090 / Colab T4・L4・A100・G4・H100）锁页暂存与 H2D 槽位通道（已落地）
+- **目标文件**：`src/llama-model.cpp`、`ggml/src/ggml-cpu/ggml-cpu.cpp`、`src/llama-moe-slot.h`、`src/llama-moe-slot.cpp`。
+- **源码级关键不变量与实现细节**：
+  1. **`make_alloc_only_buft` 跨后端适配（遵守 `ggml-cuda.cu` 指针相等断言）**：
+     - `ggml/src/ggml-cuda/ggml-cuda.cu:1546, 1994` 强制断言 `buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device)`，因此绝不能对 CUDA 克隆伪造 buffer type；而 `ggml-cuda.cu:2199` 中 `props.caps.buffer_from_host_ptr == false`，使得 `llama_model::load_tensors` 永远不会把默认 `CUDA0`/`CUDA1` 缓冲区包进只读 `mmap`，且绕过不支持 `view_src` 与 `GGML_OP_MUL_MAT_ID` 的 `CUDA_Split` 缓冲区。因此对 `!props.caps.buffer_from_host_ptr` 的离散 GPU 直接返回 `ggml_backend_dev_buffer_type(dev)`，并为 CPU 后端在 `ggml-cpu.cpp` 注册 `"CPU_AllocOnly"` 以支持 `-ngl 0` / 混合层卸载回退。
+  2. **UMA 零拷贝与离散显存 Pinned Staging 双通道自动分流**：
+     - **Apple Metal UMA（`host_addressable && !is_direct`）**：100% 保留原有单次 `preadv` 直写 `b.tensor->data` 零拷贝快路径，零额外内存占用；
+     - **NVIDIA CUDA 离散显存（`!host_addressable`）**：在初始化期通过 `ggml_backend_dev_host_buffer_type(stage_dev)`（即 `CUDA_Host` / `cudaMallocHost`）预分配 64 KiB 对齐的锁页主机内存池（`max(2 * io_threads + 4, 12)` 槽位，约 `24～32 MiB`）。I/O 线程或后台 `lookahead.worker()` 线程先 `pread` 进锁页槽位，再调用 `ggml_backend_tensor_set`（内部自动调用 `ggml_cuda_set_device(ctx->device)` 并在各线程独立的 `cudaStreamPerThread` 上发起 `cudaMemcpyAsync`，天然与主计算 Stream 并发重叠），同时在 `counters` 与 `[les]` 日志中单独计量 `h2d=` 耗时。
+  3. **设备安全的自定义算子回调**：`map_custom_deferred` 与 `map_custom_lookahead_only` 统一改走 `read_i32_ids` / `write_i32_ids`，消除对 `tensor->data` 主机可直接解引用的隐式假设。
 
 #### 模块三：双层无损环形预取队列与提交式图调度（修复 22% 丢包与重算坑）
 - **目标文件**：
