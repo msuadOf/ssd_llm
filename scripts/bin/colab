@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+exec env HOME="/Users/asuad/.gemini/users/user1" \
+    PYTHON_KEYRING_BACKEND="keyrings.alt.file.PlaintextKeyring" \
+    /Users/asuad/.gemini/users/user1/.local/bin/colab "$@"
