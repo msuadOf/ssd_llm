@@ -176,3 +176,10 @@ pt/
 tools/omni/**/pt/
 tools/omni/**/*.onnx
 tools/omni/**/*.plan
+
+# SSD-LLM training & raw benchmark outputs
+train/data/
+train/outputs/
+train/checkpoints/
+bench/results/raw/
+*.les.gguf
