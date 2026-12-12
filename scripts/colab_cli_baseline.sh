@@ -216,7 +216,7 @@ subprocess.run([
 ], check=True)
 subprocess.run([
     "cmake", "--build", str(cuda_build),
-    "--target", "llama-quantize", "llama-cli", "llama-bench", "llama-perplexity",
+    "--target", "llama-quantize", "llama-completion", "llama-cli", "llama-bench", "llama-perplexity",
     "-j", str(os.cpu_count() or 4),
 ], check=True)
 
@@ -233,7 +233,7 @@ subprocess.run([
 # 4. 执行 O_DIRECT + CUDA 受限槽位 Baseline 矩阵
 OUT_DIR = Path(f"/content/bench_out_{STAMP}_{verified_sha}")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-llama_cli = str(cuda_build / "bin" / "llama-cli")
+llama_cli = str(cuda_build / "bin" / "llama-completion")
 model_mib = LOCAL_LES_PATH.stat().st_size / (1024 ** 2)
 print(f"[Remote 4/4] 开始执行 Linux O_DIRECT + CUDA 受限槽位评测 ({model_mib:.0f} MiB, commit={verified_sha}) ...", flush=True)
 

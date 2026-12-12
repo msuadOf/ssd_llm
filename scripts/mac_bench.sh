@@ -41,10 +41,10 @@ cmake -B "${BUILD_DIR}" -S "${REPO_ROOT}" \
     -DLLAMA_BUILD_SERVER=ON \
     -DLLAMA_BUILD_UI=OFF
 
-cmake --build "${BUILD_DIR}" --target llama-cli llama-bench llama-perplexity -j "$(sysctl -n hw.logicalcpu)"
+cmake --build "${BUILD_DIR}" --target llama-completion llama-cli llama-bench llama-perplexity -j "$(sysctl -n hw.logicalcpu)"
 
 if [[ -z "${MODEL_PATH}" ]]; then
-    echo "编译完成：${BUILD_DIR}/bin/llama-cli"
+    echo "编译完成：${BUILD_DIR}/bin/llama-completion"
     echo "提示：传入 .les.gguf 模型路径即可执行 F_NOCACHE=1 基线对比测试。"
     exit 0
 fi
@@ -92,7 +92,7 @@ run_mac_case() {
     fi
 
     env "${env_vars[@]}" /usr/bin/time -l \
-        "${BUILD_DIR}/bin/llama-cli" \
+        "${BUILD_DIR}/bin/llama-completion" \
         -m "${MODEL_PATH}" \
         -ngl 999 \
         --direct-io \

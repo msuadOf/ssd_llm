@@ -43,7 +43,7 @@ cmake -B "${BUILD_DIR}" -S "${REPO_ROOT}" \
     -DLLAMA_BUILD_SERVER=ON \
     -DLLAMA_BUILD_UI=OFF
 
-cmake --build "${BUILD_DIR}" --target llama-quantize llama-cli llama-bench llama-perplexity -j "$(nproc)"
+cmake --build "${BUILD_DIR}" --target llama-quantize llama-completion llama-cli llama-bench llama-perplexity -j "$(nproc)"
 
 echo "=== [3/5] 准备 .les.gguf 模型（优先从 Google Drive 缓存暂存至本地高速 SSD） ==="
 if [[ -z "${MODEL_INPUT}" ]]; then
@@ -95,7 +95,7 @@ run_slot_case() {
     LLAMA_MOE_LOOKAHEAD_PREFETCH="${pf_on}" \
     LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH="${lookahead}" \
     LLAMA_MOE_SWEEP="${sweep_path}" \
-    "${BUILD_DIR}/bin/llama-cli" \
+    "${BUILD_DIR}/bin/llama-completion" \
         -m "${MODEL_PATH}" \
         -ngl 999 \
         --direct-io \
@@ -117,7 +117,7 @@ run_slot_case "06_B2_win32_la8" 128 32 8
 if [[ "${RUN_G0_ORACLE:-0}" == "1" ]]; then
     echo ""
     echo ">>> 测试配置 [00_G0_full_vram_oracle]"
-    "${BUILD_DIR}/bin/llama-cli" \
+    "${BUILD_DIR}/bin/llama-completion" \
         -m "${MODEL_PATH}" \
         -ngl 999 \
         --moe-slot-bank 0 \
