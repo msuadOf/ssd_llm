@@ -22,7 +22,7 @@
 - **验收标准**：`pfskip == 0`，`dup_reads == 0`，`Wasted Prefetch == 0%`；开启 `Wave-A/B` 同步置换前后同输入 Logits 误差低于 $10^{-5}$，突发冷步（8 专家全缺失）无脏读、无 NaN。
 
 ### WP3：两阶段自蒸馏训练套件与 GGUF 无损拼装（`train/`）
-- **目标模块**：`train/extract_calib.py`、`train/train_stage_a.py`、`train/cache_teacher_topk.py`、`train/train_stage_b.py`、`conversion/les/convert_les_gguf.py`
+- **目标模块**：`train/la_heads.py`、`train/extract_calib.py`、`train/train_stage_a.py`、`train/cache_teacher_topk.py`、`train/train_stage_b.py`、`train/export_la_gguf.py`、`tools/moe/convert_les_gguf.py`
 - **实施内容**：
   1. 100% 冻结主干与路由专家权重，实现 Stage A 单次前向全层并行路由 KL + Top-$k$ 蒸馏（支持 Linear 与轻量两层 MLP 路由头对比）。
   2. 实现离线 Teacher Top-128 稀疏输出概率缓存器与 Stage B 端到端输出 Logits 自蒸馏功能补偿训练。

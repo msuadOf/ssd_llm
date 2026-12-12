@@ -16,7 +16,7 @@
 - `src/llama-mmap.cpp` & `src/llama-model-loader.cpp`：流式专家区 `unmap_fragment` 零虚拟映射、`O_DIRECT` / `F_NOCACHE` 直通文件句柄与对齐内存边界。
 - `src/llama-graph.cpp` & `src/models/{qwen35moe,olmoe,minicpm5-moe}.cpp`：跨 $S$ 层 `probs_in` 承诺路由图接线、常驻 `Shared Expert` 先行与 `(slot_ids, weights)` 同步置换双水位分波次计算。
 - `ggml/src/ggml-{cuda,metal,vulkan}/`：后端锁页缓冲、Metal/Vulkan 双命令缓冲流水提交（Split-Commit）、硬件事件门控与 Vulkan UMA 主机直写修补。
-- `conversion/les/` & `train/`：`.les.gguf` 离线连续重排、两阶段自蒸馏训练与前瞻路由头 `attach` 拼装工具。
+- `tools/moe/convert_les_gguf.py` & `train/`：`.les.gguf` `16 KiB` 页对齐离线重排、两阶段自蒸馏训练（`la_heads.py`、`train_stage_a.py`、`cache_teacher_topk.py`、`train_stage_b.py`、`export_la_gguf.py`）与前瞻路由头 `attach --span S` 拼装工具。
 - `scripts/`、`bench/`、`notebooks/colab_bench.ipynb`：跨平台自动化评测、日志解析与 Colab 直连工作簿。
 
 ## 3. 语言、构建与 Git 提交约定
