@@ -1,118 +1,59 @@
-# MFlashKV-MoE (SSD-LLM) 系统与算法协同设计文档（DESIGN.md v2）
+# MFlashKV-MoE (SSD-LLM) 系统与算法协同设计文档（DESIGN.md v3 — 经 MFlashKV 与 UMA 实证文献校准版）
 
-> **项目定位**：面向受限显存/统一内存设备（2 GB～6 GB 预算）的 **零缺页直通 SSD 稀疏 MoE 推理与 2 层承诺前瞻（Committed Lookahead）协同加速系统**。
-> **基线底座**：`tc-mb/llama.cpp-omni`（基线锚点标签 `baseline-les-76819dd`），独立维护于 `code/ssd_llm`，通过 **GitHub 同步代码 + Google Drive (`MyDrive/ssd_llm/`) 持久化模型、检查点与实验归档**。
+> **项目定位**：面向受限显存/统一内存设备（2 GB～6 GB 预算）的 **零缺页直通 SSD 稀疏 MoE 推理与 2 层承诺前瞻（Committed Lookahead）协同加速系统**，同时支持 **独显四级异步 DMA（`Discrete-Staged`）** 与 **统一内存零拷贝事件门控（`UMA-Direct`：Apple M 系列 / 手机 SoC / PC 核显）** 双硬件范式。
 
-## 1. 实测问题锚定：为什么被动缓存与传统 1 层投机预取不够？
+## 1. 文献交叉审计：对标 MFlashKV 原文与 UMA 实证研究修正的五大流水线隐患
 
-在 `Qwen3.6-35B-A3B`（40 层主干 MoE + 1 层 MTP，每层 256 专家选 8，统一 `Q4_K` 打包体积 `18.98 GiB`，单专家步长 `1.6875 MiB`）与 Google Colab NVIDIA L4（Linux `O_DIRECT` 绕过主机 Page Cache）上的两轮基线实测（`colab_L4_20261212` 与 `colab_L4_fixed_20261212_160923`），定量暴露了现有架构的四大根源瓶颈：
+对照本地 `MFlashKV` 原论文（arXiv:2612.09588，第 4.2 节式 (1)–(2)、第 6 节缓存规划与冷启动预热、第 7.2 节图内异步提交、第 8.3 节图 15 拆解）以及 Apple Silicon UMA 开源实证（`TurboFieldfare` 103 组实验记录与 `InferSSD`），我们对初版流水线做了一次严格排雷，修正了以下 **5 个核心设计漏洞**：
 
-| 基线配置 (`O_DIRECT`, `n_predict=128`) | 窗口槽位 (`c+K`) | Decode 命中率 | Decode 吞吐 | TPOT (ms) | 总读盘量 (GiB) | `pread` / `h2d` (s) | `pfread` / `pfskip` | 核心瓶颈诊断 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **B0（无缓存回退）** | `0+0` | `0.0%` | `6.03 tok/s` | `165.96` | `53.5` (折算) | 全同步阻塞 | `0 / 0` | 每步同步读 320 个专家（`540 MiB/tok`），纯 GPU 计算仅占 `~8–11 ms` |
-| **真 B1（被动 LRU, W=24）** | `24+0` | `57.0%` | **`11.70 tok/s`** | **`85.48`** | **`35.48`** | `25.50 / 6.16` | `0 / 0` | 跨 Token 自然复用封顶于 `~57%–63%`，未命中仍 100% 串行阻塞关键路径 |
-| **真 B2（未训 1 层投机, W=24）** | `24+8` | `62.1%` | `10.44 tok/s` | `95.78` | `44.17` (`+24.5%`) | `35.47 / 6.53` | `7342 / 2220` | **吞吐反降 10.8%**：误预取读盘放大 + 在途重复读 + 23.2% 丢包 + 1 层掩盖不足 |
-| **真 B1 vs 真 B2（W=32）** | `32+0` vs `32+8` | `62.9%` vs `66.7%` | **`13.03`** vs `11.43` | **`76.75`** vs `87.49` | **`31.56`** vs `39.93` | `22.36` vs `31.98` | `0/0` vs `6645/2108` | 即使窗口增大，1 层未训投机仍因无效 I/O 与同步修补停顿负优化 |
+### 隐患 1：`Selection`（前瞻打分与规划）不能阻塞源层 `L-2 MoE` 启动（对照 MFlashKV 式 (2) 与图 8）
+- **原设计漏洞**：若在第 $\ell-2$ 层算完前瞻头 `LA` 后立刻插一个 CPU 同步栅栏跑 `process()`，GPU 必须排空停机等 CPU 规划完槽位才能启动 `L-2 MoE`，白白把 `Selection` 暴露在关键路径上。
+- **MFlashKV 校准修正**：`L-2 MoE` 使用的是 $\ell-4$ 层早已定好的路由与已就绪槽位，**与 `LA(l <- l-2)` 毫无数据依赖**！必须严格落实 MFlashKV 式 (2) 的**双窗口正交分离**：
+  1. **选择与规划窗口**：$T_\ell^{\text{sel}} \parallel T_{\ell-2}^{\text{MoE}}$（GPU 主流不中断直接进 `L-2 MoE`，前瞻 Top-$k$ 与槽位预约在侧流/异步事件上与 `L-2 MoE` 并行完成）；
+  2. **闪存拉取窗口**：$T_\ell^{\text{fetch}} \parallel \left(T_{\ell-1}^{\text{Attn}} + T_{\ell-1}^{\text{MoE}} + T_\ell^{\text{Attn}} + T_\ell^{\text{WaveA}}\right)$。
 
-源码与日志联合剖析表明，`B2` 反输给 `B1` 并非“预取方向错了”，而是四项机制性缺陷叠加所致：
+### 隐患 2：单用户 `BS=1` 下单层计算短于读盘（Roofline 倒挂）与同层 Wave-A/B 垫刀扩展
+- **物理核算**：MFlashKV 在云端跑 `BS=10..128`（单层计算 `0.5~2.2 ms`，32 块盘读 4KB 页仅 `0.14 ms`）；而在消费级单用户 `BS=1` 下，`Qwen3.6-35B-A3B` 单层纯计算在 L4 上仅 `~0.25 ms`、在 Apple M4 上约 `~0.41 ms`，但 `W=24` 下单层未命中约 `3` 个专家（`5.06 MiB`，`3.9 GB/s` SSD 需 `~1.3 ms`）。此时单纯靠 2 层跨层窗口（`0.50~0.82 ms`）仍不足以在 `BS=1` 完全吞掉 `1.3 ms` 读盘。
+- **四重组合破局**：
+  1. **同层两波次粗粒度重叠（Wave-A 垫刀，吸收 `TurboFieldfare` 实验结论）**：当执行到达第 $\ell$ 层 MoE 时，**不等待在途 I/O**，GPU 立即先发射 **Wave-A（常驻 Shared Expert + 已在缓存中的命中专家 $E_\ell^{\text{hit}}$，约占该层 FFN 算量的 `65%–75%`）**，只在 **Wave-B（未命中专家 $E_\ell^{\text{miss}}$）** 前等待 I/O 完成事件！这把可用掩盖窗口从 $2.0$ 层直接拉长到 **约 $2.7$ 层**（且只做粗粒度两波切分，避开 `TurboFieldfare` 实测负收益的逐专家细粒度发射）。
+  2. **零废读承诺路由（`commit2`）+ LFU-Aging 缓存 + 非均匀层配额**：砍掉 `spec` 模式下 `18.5%~30%` 的误预取废读与在途双倍读，压低分子 $m_\ell$。
+  3. **原生 MTP 微批验证（`ubatch=4`，利用 `Qwen3.6` 第 40 层自带 MTP 头）**：一次微批验证 4 个草稿 Token 时，未命中专家并集仅增长约 `1.8×`，但单层 GPU 计算时间放大 `2.5–3×` 且单步产出 `~3` 个 Token，使 $A_\ell > T_\ell^{\text{fetch}}$ 彻底跨过完全掩盖拐点。
 
-1. **单层计算窗口过短，掩盖不住 SSD 延迟**：L4 单 Token 单层计算仅约 `0.22–0.28 ms`，而单层未命中 `3` 个专家需读盘 `5.06 MiB`（`~1.5 ms` SSD + `~0.35 ms` H2D），1 层跨度（$S=1$）连单次读盘的零头都掩盖不住。
-2. **投机误预测导致 I/O 放大与同步修补停顿（Fix-up Stall）**：未重训跨层路由 `Recall@8` 平均为 `81.48%`（浅层暴跌至 `L1=53.5%`、`L2=62.3%`）。约 `18.5%` 的误预测白白浪费了宝贵的 SSD 带宽，而漏猜的真实专家在目标层仍需同步阻塞读盘。
-3. **在途重复读盘风暴（In-Flight Double-Read，见 `src/llama-moe-slot.cpp:329, 1063`）**：窗口模式下 `take()` 不等待正在读盘的 `kSlotPending` 槽位，且未登记 `expert_inflight_slot[e]`；当后台线程读到 80% 时主线程到达目标层，看到 `expert_to_slot[e] < 0` 会**对同一专家发起第二次完整同步 `pread`**，随后后台线程读完在 `publish_slot_in_window` 中直接丢弃成果，造成严重双倍读盘。
-4. **单槽队列 23.2% 繁忙丢包与线程反复创建销毁（`src/llama-moe-slot.cpp:387, 472`）**：单布尔位 `job_pending` 导致 `2,220 / 9,562` 次预取被直接丢弃（`pfskip`），且每层动态 `std::thread` 创建销毁 4 个线程（每 Token 160 次内核线程调度），同时同一线程串行执行 `pread -> cudaMemcpyAsync+Sync` 浪费了 24% 的 NVMe 队列占空比。
+### 隐患 3：并发 DMA 与主计算争抢共享内存带宽 / SLC（MFlashKV 第 8.3 节 & TurboFieldfare M5 Pro 反转坑）
+- **文献实证警告**：MFlashKV 图 15 发现 Janus 后台盲目预读使并发 Attention 变慢 `1.5×`、MoE 变慢 `1.3×`；`TurboFieldfare` 在 M5 Pro 上发现激进投机预读反而拖慢端到端解码。在 UMA（共享 LPDDR5X 与系统级缓存 SLC）上，多余的 `memcpy` 或无效预读会直接抢走 GPU GEMV 的内存带宽！
+- **修正设计**：① `commit2` 保证 **100% 读取皆为必用专家（0 字节无效带宽占用）**；② UMA 强制 `16 KiB` 页对齐零拷贝 `preadv` 直写最终槽位（消灭 Vulkan UMA 假独显双倍内存拷贝与 Linux `O_DIRECT` 回退 `memcpy`）；③ UMA I/O 工作线程限制在 `2–4` 个并绑定能效核（E-cores），避免抢占大核与打爆内存控制器写翻转。
 
-## 2. 零缺页、零 Swap、反 `mmap` 污染的直通 SSD 内存隔离架构
+### 隐患 4：Prefill → Decode 切换清空缓存导致前 20 步冷启动悬崖（对照 MFlashKV 第 6.3 节图 11）
+- **现有代码漏洞**：`src/llama-moe-slot.cpp:2880` 在进入 Decode 第 1 步时调用 `clear_layer_cache` 把 40 层 `.dec` 窗口全部清零，导致首步 `0%` 命中（同步硬读 `540 MiB`），前 20 步命中率缓慢爬坡。
+- **MFlashKV 式零 I/O 尾部种子预热（Prefill-Tail Seeding）**：借鉴 MFlashKV 图 11“用 Prefill 末尾 Token 选集预热可将首步命中率从 0% 拉到 74%–84%”的发现，在 Prefill 最后一个 chunk 处理末尾 $x$（默认 `16–64`）个 Prompt Token 时，统计各层高频激活专家，并将**此时正驻留在 Prefill 共享 Bank 内存里的对应专家直接拷入/提升进物理隔离的 `.dec` 窗口**（纯内存内操作，**0 额外 SSD I/O**），彻底削平首步冷启动悬崖。
 
-### 2.1 为什么不能用 `mmap` 按需缺页（Demand Paging）流式读专家？
+### 隐患 5：纯按层均分 LRU 在层间偏斜与高频专家下的次优性（对照 MFlashKV 图 10 & FlashMoE / TurboFieldfare）
+- **文献与实测对齐**：MFlashKV 图 10 证明各层未命中率严重偏斜（谷底浅层未命中是冷层的 2～6 倍，与我们实测 `Qwen3.6` 的 `L0=6.67, L1=5.46` vs `L14=2.34` 完全吻合）；`TurboFieldfare` 实测 **LFU（带新近度平局决胜）** 比纯 LRU 降低 `10.7%` 读盘耗时。
+- **修正设计**：槽位替换升级为 **LFU-Aging（频次 + 步进衰减 + 承诺槽位世代锁 `reserved_step`）**，避免语法高频专家被偶发长尾专家冲掉；并支持基于实测未命中分布自动生成总槽位数不变的**非均匀层配额（Skew-Aware Layer Quota）**（对 `L0, L1` 无前驱层与浅层谷底倾斜高配额）。
 
-在受限内存设备（或主机内存小于模型总体积的边缘节点）上，依赖操作系统 `mmap` 映射整份 `19 GiB` GGUF 会触发三重灾难：
-1. **同步硬件缺页中断（Major Page Fault）不可控**：GPU/CPU 触碰未驻留虚拟页时陷入内核态 `do_fault`，阻塞当前执行流，无法与 GPU 计算做确定性用户态流水线重叠，且内核 `POSIX_FADV_SEQUENTIAL`（`src/llama-mmap.cpp:462`）会盲目预读相邻未激活专家造成读放大。
-2. **Page Cache 挤爆物理内存并触发 Swap 抖动（Thrashing）**：`mmap` 缺页读入的文件页会持续堆积在操作系统 Page Cache 中；当累计触碰专家逼近物理内存上限时，Linux `kswapd` 或 macOS `vm_compressor` 会将推理进程自身的匿名工作内存（KV Cache、激活缓冲、甚至槽位缓冲本身）压缩或换出到 SSD **Swap 分区**，把“只读流式推理”恶化成“先写 Swap 再读 Swap”的双向磁盘抖动。
-3. **测试失真**：在大内存机器（如 Colab 52 GB RAM）上，`mmap` 或普通缓冲 `pread` 会把专家偷偷留在 Page Cache，第二轮推理测出的是内存带宽而非真实 SSD 性能。
+## 2. 零缺页、零 Swap 直通 SSD 内存边界（双平台三层硬隔离）
 
-### 2.2 三层物理隔离设计（确保 `majflt_decode == 0` 且零 Swap）
+1. **专家区零 `mmap` 映射**：Linux `--direct-io` 关闭 `use_mmap`；macOS 在常驻前缀加载后对 `[moe_region_begin, file_size)` 显式执行 `unmap_fragment`（`munmap`），17.13 GiB 专家区占 **0 虚拟地址空间**，从硬件 MMU 层面根除隐式缺页中断与内核顺序预读放大。
+2. **双平台绕过 Page Cache**：Linux `O_DIRECT`（4 KiB 对齐）+ `POSIX_FADV_DONTNEED`；macOS 全程 `fcntl(fd, F_NOCACHE, 1)` + `POSIX_MADV_DONTNEED`。
+3. **活跃内存物理锁页防 Swap**：独显使用 VRAM + `CUDA_Host` 锁页中转池；UMA 对 `16 KiB` 页对齐的 `.dec` 槽位缓冲与控制页执行 `mlock()`，阻断 `kswapd` / `vm_compressor` 换页，每次实验通过 `getrusage` 硬校验解码期 **`majflt_decode == 0`**。
 
-我们将模型文件物理切分为 **常驻前缀区** `[0, moe_region_begin)`（约 `1.85 GiB`，含词表、注意力、Norm 与轻量前瞻路由器）与 **4096 字节页对齐专家区** `[moe_region_begin, EOF)`（约 `17.13 GiB`），实施三层硬隔离：
+## 3. UMA 设备专属时序设计（`UMA-Direct`：Apple M 系列 Metal + 手机/核显 Vulkan）
 
-| 隔离层级 | Linux + NVIDIA CUDA 独显路径 | macOS + Apple Metal 统一内存 (UMA) 路径 | 验证指标 |
-| :--- | :--- | :--- | :--- |
-| **1. 彻底解除专家区 `mmap` 虚拟映射** | `--direct-io` 自动令 `llama_model_loader` 关闭 `use_mmap`（`llama-model-loader.cpp:572`），专家载体从 `weights_map` 摘除，**0 字节进入进程 VMA** | 加载完常驻前缀后显式调用 `unmap_fragment(moe_region_begin, file_size)`（或强制 `--no-mmap`），专家区在虚拟地址空间彻底不可见，杜绝任何隐式缺页可能 | `/proc/self/smaps` / `vmmap` 专家映射为 `0` |
-| **2. 内核态绕过 Page Cache 直读闪存** | `open(..., O_RDONLY \| O_DIRECT)` + 4 KiB 块对齐 `pread` 直入 64 KiB 对齐缓冲，内核零页缓存留存；初始化期调用 `posix_fadvise(..., POSIX_FADV_DONTNEED)` 清空历史残留缓存 | 对 `llama_file` 与 `expert_fd` 全程开启 `fcntl(fd, F_NOCACHE, 1)`，并在初始化时对专家区间施加 `POSIX_MADV_DONTNEED` 驱逐历史缓存页 | 连续多轮评测 `realio` 恒等于物理 SSD 带宽 |
-| **3. 锁定活跃缓冲防止 Swap / 内存压缩** | 常驻主干与 `.dec` 专家窗口位于 **GPU 独立显存 (`CUDA0`)**；主机中转池使用 **`CUDA_Host` (`cudaMallocHost`) 内核锁页内存**，操作系统绝不换出 | 常驻主干走独立分配（非文件映射后备页），并对 `.dec` 专家槽位池支持 `mlock()` 物理锁页（`LLAMA_MOE_MLOCK_SLOTS=1`），防止被 macOS `vm_compressor` 压缩或换入 Swap | `getrusage(RUSAGE_SELF)` 采样解码期 **`ru_majflt_delta == 0`** |
+在统一内存设备（Apple M4、高通骁龙 Adreno 手机、AMD/Intel 核显）上，不仅没有 PCIe 总线拷贝，更核心的是 **CPU、GPU 与 NVMe/UFS DMA 控制器共享同一物理地址空间与硬件一致性缓存**。我们据此设计 **“预先定槽 + 零拷贝散写 + 硬件共享事件门控 + 同层两波垫刀”** 的五拍 UMA 专属时序：
 
-## 3. MFlashKV 式 $S$ 层承诺前瞻（Committed Lookahead）与四级异步流水线
+1. **T0 — 非阻塞前瞻拍板（Layer $\ell-2$ Attention 尾，GPU 不停机）**：
+   GPU 算完 `L-2 Attn` 后紧接执行 `LA(l <- l-2)` 轻量头（`< 10 µs`），将第 $\ell$ 层最终提交的 Top-$k$ ID 与门控权重直接写入统一内存控制页，触发轻量信号 `la_ready(step, l)`；**GPU 命令缓冲绝不在此处排空等待 CPU**，而是无缝继续执行 `L-2 MoE`（消费两层前早已就绪的槽位）。
+2. **T1 — 能效核零拷贝查表与预先定槽（与 `L-2 MoE` 并行，约 `3 µs`）**：
+   绑定在 E-core 的协调线程直接解引用统一内存指针读取 `Top-k ID`（0 API 拷贝），查询第 $\ell$ 层 LFU-Aging 表，划分为命中集 $E_\ell^{\text{hit}}$ 与缺失集 $E_\ell^{\text{miss}}$，**在读盘开始前就为每个缺失专家预订好目标 `.dec` 槽位号**（标 `kInFlight` 与世代保护），并将完整槽位索引表直接写回统一内存供 GPU 后续直接绑定。
+3. **T2 — 闪存硬件 Scatter-Gather 直写 GPU 槽位（横跨 `L-2 MoE` 尾 + `L-1` 全层 + `L Attn`）**：
+   常驻 E-core I/O 线程对 `16 KiB` 对齐的共享 GPU 槽位（Metal `MTLResourceStorageModeShared` / Vulkan UMA `HOST_VISIBLE | HOST_COHERENT | DEVICE_LOCAL` 持久映射缓冲，修复 `ggml-vulkan` `is_host` 缺失与 Linux `O_DIRECT` 回退）发起 `preadv`（Linux/Android 可选 `io_uring` 注册固定缓冲）：NVMe/UFS DMA 一步把连续专家块散写进 `gate.dec / up.dec / down.dec`，**0 暂存池、0 `memcpy`**；全部返回后在内存原子推进 `MTLSharedEvent` / Vulkan Timeline Semaphore 至 `io_done(step, l)`。
+4. **T3 — 同层 Wave-A 零等待垫刀（Layer $\ell$ Attention 后立即执行）**：
+   GPU 算完 `L Attn`（及 `LA(l+2)`）后，**无需询问 CPU、无需等 `io_done(step, l)`**，立即先执行第 $\ell$ 层的 **常驻 Shared Expert + 已命中路由专家 $E_\ell^{\text{hit}}$**，白赚约 `0.7` 层 FFN 的额外掩盖窗口。
+5. **T4 — GPU 硬件前端事件放行与 Wave-B 收尾**：
+   仅在发射缺失专家分支 **Wave-B ($E_\ell^{\text{miss}}$)** 前，由 GPU 硬件命令处理器执行 `encodeWaitForEvent(io_done, step, l)`：若 `T2` 已在长达 `2.7` 层的窗口内完成，GPU **零停顿（`< 1 µs`）直接冲过栅栏**算完 Wave-B 并做残差归约；即使极端突发慢盘差最后一点尾巴，也仅原地等剩余尾差而不触发整图回退 CPU 重编码。
 
-### 3.1 算法改造：跨 $S$ 层（默认 $S=2$）承诺路由与零重算前向图
+## 4. 两阶段自蒸馏（Self-Distillation）重训练设计（100% 冻结专家权重）
 
-借鉴 MiniMax `MFlashKV`（arXiv:2612.09588）“将稀疏选择提前 2 层作为模型原生决策、消除预测后修正”的核心思想，将其从稀疏 KV 块迁移至 MoE 专家路由（保留跨度 $S \in \{1, 2, 3, 4\}$ 可配置，默认 $S=2$）：
-
-1. **起始层 $\ell \in [0, S-1]$（原生路由 + 异构大窗口倾斜保护）**：
-   前 $S$ 层无 $\ell-S$ 前驱，保持原生路由器 $W_\ell^{\text{orig}}$。根据实测逐层未命中分布（`L0=6.67`、`L1=5.46` 远高于中深层的 `2.34`），在相同总显存槽位预算下通过 `LLAMA_MOE_LAYER_WINDOWS` 为 $\ell < S$ 分配高配窗口（如 `W_0=W_1=64~96`，深层 `W=16~20`），压低起始层冷未命中。
-2. **承诺层 $\ell \in [S, L-1]$（提前 $S$ 层一锤定音，目标层零重算、零 Fix-up）**：
-   - 在第 $\ell - S$ 层完成 Attention 与残差相加得到 $h_{\ell-S}^{\text{post-attn}}$ 后、**执行第 $\ell-S$ 层重负载 MoE FFN 之前**，立即计算第 $\ell$ 层的前瞻路由 logits：
-     - **线性头 (`Linear-LA`)**：$z_\ell^{\text{la}} = W_\ell^{\text{la}} \, \text{RMSNorm}(h_{\ell-S}^{\text{post-attn}}; \gamma_\ell^{\text{la}})$（单层仅 `[2048, 256]` FP32 矩阵乘，L4 耗时小于 `8 µs`）；
-     - **残差瓶颈头 (`MLP-LA`，针对浅层非线性漂移的增强选项)**：$z_\ell^{\text{la}} = W_{\ell,0}^{\text{la}} \hat{u} + W_{\ell,2}^{\text{la}} \text{SiLU}(W_{\ell,1}^{\text{la}} \hat{u})$（秩 $r=256$，初始化 $W_{\ell,0}^{\text{la}}=W_\ell^{\text{orig}}, W_{\ell,2}^{\text{la}}=0$）。
-   - 选出 Top-$k$ 专家 ID $\mathcal{E}_\ell^{\text{commit}} = \text{TopK}(z_\ell^{\text{la}}, k)$ 立即推入后台异步 I/O 流水线；
-   - 当执行推进至第 $\ell$ 层时，直接把显存中保存好的 $z_\ell^{\text{la}}$ 作为 `probs_in` 喂入 `build_moe_ffn(..., gate_inp=nullptr, probs_in=z_la[l])`（复用 `src/llama-graph.cpp:1525` 原生接口）：
-     - **跳过第 $\ell$ 层原路由器计算**；
-     - **实际消费专家与 $S$ 层前发起预取的集合 100% 严格一致**：无效投机废读降为 **`0 Bytes`**，猜错同步修补停顿（Fix-up Stall）降为 **`0 ms`**！
-   - **Prefill 与 Decode 严格同构**：Prefill 阶段对 $\ell \ge S$ 同样使用 $z_\ell^{\text{la}}$ 作为 `probs_in`（走共享大 Bank 顺序合并读盘），确保训练、Prefill、Decode 数学等价，不产生 KV 状态分布偏移。
-
-### 3.2 系统改造：四级解耦流水线与在途合并（消除四大系统缺陷）
-
-为把 $S$ 层计算窗口与 PCIe/NVMe 硬件并发压榨到极致，我们将原来的“单槽串行 worker”重构为 **四级硬件解耦流水线**：
-
-1. **Stage 1 — 提前发射与在途合并调度器（CPU Coordinator，`process(l-S)` 顶部优先发射）**：
-   - **发射置顶**：进入第 `il` 层 `process(il)` 时，**第一步先读取并入队第 `il + S` 层的预取请求**（而不是等当前层 `install_pending` 跑完才发射），最大化 I/O 提前量。
-   - **有界多槽环形队列（`pfskip = 0`）**：用容量 16 的环形层任务队列替代单布尔 `job_pending`，支持跨层多波次 I/O 并发在途。
-   - **逐专家在途状态机（彻底消灭重复读盘）**：每层维护三态表：`kResident(slot)`、`kInFlight(slot, future_seq)`、`kAbsent`。若后台正在读专家 $e$ 时主线程提前到达，主线程识别 `kInFlight` 后**直接在条件变量上 Join 该专家剩余尾巴**，绝不发起第二次 `pread`；同时 `pin_step[slot]` 锁住未来 $S$ 层已承诺槽位，确保第 $\ell-1$ 层的预取绝不会淘汰第 $\ell-2$ 层刚为第 $\ell$ 层备好的槽位。
-2. **Stage 2 — 常驻 NVMe Direct-I/O 线程池（`nvme_reader_pool`）**：
-   - `init()` 时一次性启动 $N_{\text{io}}$（默认 4～8）个常驻线程（消灭每 Token 160 次 `pthread_create`），线程**只做 4 KiB 对齐 `O_DIRECT` / `F_NOCACHE` `pread` 到 `pinned_stage_pool` 锁页槽位**，读完立刻推入 H2D 队列去抓下一个专家，保持 NVMe 控制器队列深度 100% 满载。
-3. **Stage 3 — 独立异步 DMA 上传流（`h2d_uploader_worker`，仅独显 CUDA 启用；UMA 零拷贝直通）**：
-   - 独立常驻上传线程绑定专用非阻塞 `cudaStream` + `cudaEvent`，对整个连续专家块（或合并连续段）一次性发起 `cudaMemcpyAsync`，与 Stage 2 的下一批 SSD `pread` 及 Stage 4 的 GPU SM 计算**三路硬件并行**，事件完成后原子发布 `kInFlight -> kResident`。
-4. **Stage 4 — GPU 主计算流（SM Compute Stream）**：
-   - 连续执行 $T_{\text{comp}}(\ell-2 \to \ell)$（即 Layer $\ell-2$ MoE + Layer $\ell-1$ 全层 + Layer $\ell$ Attention），到达 Layer $\ell$ MoE 时直接命中已就绪 `.dec` 槽位。
-
-## 4. 对标 MFlashKV 论文的分阶段流水线时序评估与自适应调优准则
-
-为定量回答“流水线重叠得是否合理、跨度 $S=2$ 是否足够、瓶颈在延迟还是带宽”，我们在 C++ 运行时内置**微秒级分阶段时序探针（Pipeline Stage Profiler，`LLAMA_MOE_PROFILE_STAGES=1`）**，为每个预取任务记录 5 个高精度单调时钟戳：
-
-$$t_{\text{enq}}(\ell) \;\longrightarrow\; t_{\text{io\_start}}(\ell) \;\longrightarrow\; t_{\text{io\_end}}(\ell) \;\longrightarrow\; t_{\text{h2d\_end}}(\ell) \;\longleftrightarrow\; t_{\text{consume}}(\ell)$$
-
-据此自动拆解并输出每层、每 Token 的 **7 项核心时序指标** 与 **3 项重叠度判据**：
-
-1. **七项微秒级阶段耗时**：
-   - $T_{\text{window}}(\ell) = t_{\text{consume}}(\ell) - t_{\text{enq}}(\ell)$：$S$ 层前瞻提供的**可用计算掩盖窗口总长**；
-   - $T_{\text{queue}}(\ell) = t_{\text{io\_start}}(\ell) - t_{\text{enq}}(\ell)$：**队列排队等待时间**（前序层 I/O 尚未排空导致的积压）；
-   - $T_{\text{ssd}}(\ell) = t_{\text{io\_end}}(\ell) - t_{\text{io\_start}}(\ell)$：**纯 SSD `O_DIRECT` 读取耗时**；
-   - $T_{\text{h2d}}(\ell) = t_{\text{h2d\_end}}(\ell) - t_{\text{io\_end}}(\ell)$：**纯 PCIe H2D 异步 DMA 耗时**（UMA 上为 `0`）；
-   - $T_{\text{slack}}(\ell) = t_{\text{consume}}(\ell) - t_{\text{h2d\_end}}(\ell)$：**流水线富余裕度（Slack）**：
-     - $T_{\text{slack}}(\ell) \ge 0$：该层 SSD + H2D 延时被 **100% 完全掩盖**，关键路径暴露停顿为 `0`；
-     - $T_{\text{slack}}(\ell) < 0$：掩盖不足，其绝对值即为关键路径残余等待 $T_{\text{stall\_join}}(\ell) = -T_{\text{slack}}(\ell)$；
-   - $T_{\text{stall\_sync}}(\ell)$：未覆盖层（如 $\ell < S$ 或 `spec` 猜错层）的同步冷读停顿；
-   - `majflt_decode`：`getrusage` 实测解码期操作系统硬缺页中断次数（硬性验收标准：`== 0`）。
-
-2. **三项定量重叠度评估与调优决策矩阵（论文核心分析图依据）**：
-   - **掩盖效率** $\eta_{\text{hide}} = 1 - \frac{\sum_\ell (T_{\text{stall\_join}}(\ell) + T_{\text{stall\_sync}}(\ell))}{\sum_\ell (T_{\text{ssd}}(\ell) + T_{\text{h2d}}(\ell))_{\text{serial}}}$（对比串行无重叠基准被成功隐藏的 I/O 时间比例）；
-   - **单层窗口裕度比** $\rho_{\text{span}}(\ell) = \frac{T_{\text{window}}(\ell)}{T_{\text{ssd}}(\ell) + T_{\text{h2d}}(\ell)}$；
-   - **稳态带宽负载率** $\theta_{\text{bw}} = \frac{\sum_{\ell=0}^{L-1} m_\ell \cdot \text{stride}}{B_{\text{SSD}} \cdot T_{\text{compute\_total}}}$。
-
-| 实测探针现象 | 物理根因诊断 | 定量调整策略 |
-| :--- | :--- | :--- |
-| $T_{\text{queue}} \approx 0$，但 $\rho_{\text{span}} < 1$（$T_{\text{stall\_join}} > 0$） | **延时受限（Latency-bound）**：SSD 带宽有富余，但 $S=2$ 层计算窗口短于单次读盘延时 | 将前瞻跨度调大至 **`S = 3`**（`--moe-lookahead-span 3`），拉长 $T_{\text{window}}$ |
-| $T_{\text{queue}}(\ell)$ 随层号 $\ell=2 \to 39$ 线性累积增长（$\theta_{\text{bw}} > 1$） | **带宽受限（Bandwidth-bound）**：单步总未命中字节除以 SSD 带宽超过整步纯 GPU 计算耗时，仅加跨度 $S$ 无法消除稳态排队 | ① 启用按层非均匀窗口 `LLAMA_MOE_LAYER_WINDOWS`（向高未命中浅层倾斜槽位）；② 切换 `Q3_K` 降低单专家步长 24%；③ 配合投机解码微批验证（`ubatch=4~8`）摊薄单 Token 带宽并放大计算窗口 |
-| $\ell \ge S$ 层 $T_{\text{stall\_join}} \approx 0$，仅 $\ell \in \{0, 1\}$ 层 $T_{\text{stall\_sync}}$ 突出 | **起始边界瓶颈（Boundary-bound）** | 将槽位预算优先倾斜给 `L0, L1`（或小预算常驻 `L0, L1` 高频 Top-64 热专家预热表 `LLAMA_MOE_PREWARM`） |
-
-## 5. 两阶段自蒸馏（Self-Distillation）重训练设计（100% 冻结专家权重）
-
-由于我们 **100% 冻结原模型注意力与全部路由专家矩阵（`gate_exps / up_exps / down_exps`）**，无需像 `MFlashKV` 从头续训 420B tokens，只需极低成本的**两阶段自蒸馏**即可恢复承诺路由精度，且训练出的前瞻头可直接 `attach` 进现有 `.les.gguf`（无需重做量化）：
-
-1. **Stage A — 单次前向全层并行路由自蒸馏（Router Distribution + Top-$k$ Listwise Distillation）**：
-   - 冻结原模型作为教师（支持 BF16 或 4-bit/8-bit 量化主干加载），单次前向同时采集全部层输入残差 $\tilde{h}_{\ell-S} = \text{sg}(h_{\ell-S}^{\text{post-attn}})$ 与原路由器教师 logits $z_\ell^{\text{orig}}$，**一次前向并行更新全部 $L-S$ 个前瞻路由器**：
-     $$\mathcal{L}_{\text{StageA}} = \sum_{\ell=S}^{L-1} \left[ \tau^2 D_{\text{KL}}\!\left(\sigma(z_\ell^{\text{orig}}/\tau) \;\|\; \sigma(z_\ell^{\text{la}}/\tau)\right) + \alpha \, \mathcal{L}_{\text{TopK-CE}}\!\left(\mathcal{E}_\ell^{\text{orig}}, z_\ell^{\text{la}}\right) \right]$$
-   - 验收指标：观察各层（特别是浅层 `L2..L5`）`Recall@8` 从未训跨 2 层的 `~60–72%` 提升至 `85%+`，测试 `Linear-LA` vs `MLP-LA` 增益以决定是否仅对前 6 层启用低秩残差瓶颈。
-2. **Stage B — 冻结专家本体的端到端输出 Logits 自蒸馏（Functional Compensation Distillation）**：
-   - 将前向图的第 $\ell \ge S$ 层真正切换为承诺路由 $(z_\ell^{\text{la}}, \mathcal{E}_\ell^{\text{la}})$ 执行真实专家计算（通过 Straight-Through Estimator 传递门控权重梯度 $w_\ell^{\text{la}}$，专家权重本体依然 `requires_grad = False`！）；
-   - 以原模型最终词表输出分布 $P_{\text{teacher}}(y_t \mid y_{<t})$ 为自蒸馏软标签，联合优化：
-     $$\mathcal{L}_{\text{StageB}} = \tau_{\text{out}}^2 D_{\text{KL}}\!\left(P_{\text{teacher}}(\cdot / \tau_{\text{out}}) \;\|\; P_{\text{commit}}(\cdot / \tau_{\text{out}})\right) + \beta \, \mathcal{L}_{\text{CE}} + \lambda \, \mathcal{L}_{\text{StageA}}$$
-   - **自蒸馏核心优势**：即便前瞻 Top-8 在第 7、8 名低权重末尾专家（权重通常 `< 0.04`）与原路由有差异，Stage B 会自动微调前 6～7 个主专家的门控混合系数 $w_\ell^{\text{la}}$（及可选每层 `ffn_norm` 缩放因子）进行**功能性补偿**，使最终输出分布与 PPL 逼近原模型，同时保持 `.les.gguf` 中 `17.13 GiB` 的专家量化字节一字不改！
+保持原模型注意力与 `17.13 GiB` 路由专家字节 **100% 冻结**（新训练的 `~76 MiB` 前瞻头通过 `convert_les_gguf.py attach` 1 分钟无损拼入原 `.les.gguf`）：
+- **Stage A（全层并行路由分布 + Top-$k$ 蒸馏）**：参照 MFlashKV 第 5.1/5.5 节，对早期残差施加停止梯度 $\text{sg}(x_{\ell-S}^{\text{pre-MoE}})$ 并经独立可学习 RMSNorm 对齐尺度，单次前向并行训练全部 $\ell \ge S$ 层前瞻头（对比纯线性头与浅层低秩瓶颈头）。
+- **Stage B（离线稀疏 Teacher Logits 缓存的端到端功能补偿自蒸馏）**：前向硬切换为承诺路由 $(z_\ell^{\text{la}}, \mathcal{E}_\ell^{\text{la}})$，利用离线缓存的教师模型 Top-128 输出概率分布优化 $D_{\text{KL}}(P_{\text{teacher}} \| P_{\text{commit}})$，自动微调命中主专家的混合门控权重以补偿末尾低权重专家差异。
