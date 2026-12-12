@@ -2352,17 +2352,41 @@ int32_t llama_model::moe_layer_windows_total() const {
 }
 
 int32_t llama_model::moe_prefetch_slots() const {
-    if (!pimpl->moe_experts) {
+    if (!pimpl->moe_experts || !moe_slot_bank_enabled()) {
         return 0;
     }
-    const char * s = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH");
-    const bool on = s && *s && *s != '0';
-    if (!on) {
+    // 必须与 lookahead_expert_prefetch::init() 保持完全一致的默认策略（流式模式下默认开启 depth=8）
+    // 与 bank 容量夹紧规则，确保加载期创建的 .dec 视图宽度 (c_il + K) 与运行期 bind() 严格相等。
+    static constexpr int32_t kMaxDepth = 16;
+    const char * on = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH");
+    const char * d  = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
+    const char * legacy_short = std::getenv("LLAMA_MOE_LOOKAHEAD");
+
+    if (on && on[0] == '0') {
         return 0;
     }
-    const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
-    int32_t k = d ? atoi(d) : 8;
-    return std::max(0, std::min(k, 64));
+    if (!on && !d && legacy_short && legacy_short[0] == '0') {
+        return 0;
+    }
+
+    int32_t k = 8;
+    if (d && *d) {
+        const int v = atoi(d);
+        if (v < 0) {
+            k = 0;
+        } else {
+            k = std::min<int32_t>(v, kMaxDepth);
+        }
+    } else if (legacy_short && *legacy_short) {
+        const int v = atoi(legacy_short);
+        k = std::max<int32_t>(0, std::min<int32_t>(v, kMaxDepth));
+    }
+
+    const int32_t bank = moe_slot_bank_size();
+    if (k > 0 && bank > 0 && bank < 2 * k + 8) {
+        return 0;
+    }
+    return std::max<int32_t>(0, std::min<int32_t>(k, kMaxDepth));
 }
 
 const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {

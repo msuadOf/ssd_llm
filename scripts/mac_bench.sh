@@ -38,7 +38,8 @@ cmake -B "${BUILD_DIR}" -S "${REPO_ROOT}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF \
-    -DLLAMA_BUILD_SERVER=OFF
+    -DLLAMA_BUILD_SERVER=ON \
+    -DLLAMA_BUILD_UI=OFF
 
 cmake --build "${BUILD_DIR}" --target llama-cli llama-bench llama-perplexity -j "$(sysctl -n hw.logicalcpu)"
 
@@ -78,7 +79,13 @@ run_mac_case() {
     )
     if [[ "${bank}" != "0" ]]; then
         env_vars+=("LLAMA_MOE_DECODE_WINDOW=${win}")
-        env_vars+=("LLAMA_MOE_LOOKAHEAD=${lookahead}")
+        if [[ "${lookahead}" -le 0 ]]; then
+            env_vars+=("LLAMA_MOE_LOOKAHEAD_PREFETCH=0")
+            env_vars+=("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH=0")
+        else
+            env_vars+=("LLAMA_MOE_LOOKAHEAD_PREFETCH=1")
+            env_vars+=("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH=${lookahead}")
+        fi
     fi
     if [[ -n "${sweep_file}" ]]; then
         env_vars+=("LLAMA_MOE_SWEEP=${sweep_file}")

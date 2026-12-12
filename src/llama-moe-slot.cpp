@@ -197,16 +197,20 @@ struct lookahead_expert_prefetch {
         // slow path unless the caller happened to know the variable name — the opposite of what a
         // streamed file is for.
         //
-        // `LLAMA_MOE_LOOKAHEAD_PREFETCH=0` still turns it off, which is what tuning runs need.
+        // `LLAMA_MOE_LOOKAHEAD_PREFETCH=0` (or shorthand `LLAMA_MOE_LOOKAHEAD=0`) turns it off.
         const char * on = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH");
-        const bool explicitly_off = on && on[0] == '0';
+        const char * d  = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
+        const char * legacy_short = std::getenv("LLAMA_MOE_LOOKAHEAD");
+        const bool explicitly_off = (on && on[0] == '0') ||
+                                    (!on && !d && legacy_short && legacy_short[0] == '0');
         if (!explicitly_off) {
             want = 8;
-            if (const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH")) {
+            if (d && *d) {
                 const int v = atoi(d);
-                if (v >= 0 && v <= kMaxDepth) {
-                    want = v;
-                }
+                want = v < 0 ? 0 : std::min<int>(v, kMaxDepth);
+            } else if (legacy_short && *legacy_short) {
+                const int v = atoi(legacy_short);
+                want = std::max<int>(0, std::min<int>(v, kMaxDepth));
             }
         } else {
             // the mechanism was called FATE before this rename; keep the old spellings loud
@@ -214,7 +218,8 @@ struct lookahead_expert_prefetch {
                 moe_log("lookahead-prefetch: off, and LLAMA_MOE_FATE* is no longer read; "
                         "use LLAMA_MOE_LOOKAHEAD_PREFETCH[=_DEPTH]");
             } else {
-                moe_log("lookahead-prefetch: off (LLAMA_MOE_LOOKAHEAD_PREFETCH=%s)", on ? on : "0");
+                moe_log("lookahead-prefetch: off (LLAMA_MOE_LOOKAHEAD_PREFETCH=%s)",
+                        on ? on : (legacy_short ? legacy_short : "0"));
             }
         }
         {
@@ -911,16 +916,26 @@ struct llama_moe_slot_runtime::impl {
                 }
             }
             if (!fail.empty()) {
-                // 绑不上就退回共享 bank（那是正确路径），但必须**大声**报出来 ——
-                // 静默回退会让人以为窗口生效了，测出来的数是假的。
+                // 绑不上就退回共享 bank（那是正确路径），但必须**大声**报出来，
+                // 并完整复位 resolve_decode_window() 改过的 lookahead.window_mode 等状态。
                 moe_log("decode-cache: 绑定失败，回退到共享 bank（窗口关闭）。原因: %s",
                         fail.c_str());
                 for (auto & st : layers) {
                     st.dec_bindings.clear();
                     st.dec_pack_order.clear();
                     st.dec_pack_ok = false;
+                    st.window_start = 0;
+                    st.window_width = 0;
+                    if (st.enabled) {
+                        st.slot_to_expert.assign(n_slots, kSlotFree);
+                        st.slot_age.assign(n_slots, 0);
+                    }
                 }
+                layer_width.assign(layers.size(), 0);
                 decode_window = 0;
+                prefetch_slots = 0;
+                window_max_rows = 1;
+                lookahead.window_mode = false;
             } else {
                 moe_log("decode-cache: %d 层绑定 decode 张量（基础 cache %d + prefetch %d slot，pack %d/%d）",
                         n_dec, (int) decode_window, (int) prefetch_slots, n_dec_pack_ok, n_dec);
@@ -1287,8 +1302,12 @@ struct llama_moe_slot_runtime::impl {
             return;
         }
         decode_window = want;
-        // 预读暂存区大小 = 预读深度（K）。没开预读就是 0，等于退回「只有缓存区」。
-        prefetch_slots = lookahead.enabled ? std::max(0, (int32_t) lookahead.depth) : 0;
+        // 预读暂存区大小 K 必须以模型侧加载期分配 .dec 张量时的 moe_prefetch_slots() 为唯一权威来源，
+        // 并同步对齐 lookahead 深度，彻底消除加载期与运行期的宽度偏差。
+        prefetch_slots = std::max<int32_t>(0, model.moe_prefetch_slots());
+        if ((lookahead.enabled ? (int32_t) lookahead.depth : 0) != prefetch_slots) {
+            lookahead.set_depth(prefetch_slots);
+        }
         {
             // 默认统一 LRU：预读与主路径共用整个窗口 (c+K)。
             // `LLAMA_MOE_PREFETCH_UNIFIED=0` 退回分区模式（只作 A/B 用）。
@@ -1398,11 +1417,20 @@ struct llama_moe_slot_runtime::impl {
         }
 
         const int32_t n_moe_layers = model.moe_experts_layer_count();
-        const size_t total = (size_t) decode_window * (size_t) n_moe_layers;
+        size_t total = 0;
+        size_t sample_pack_bytes = 0;
+        for (const auto & st : layers) {
+            if (st.enabled) {
+                total += (size_t) std::max<int32_t>(0, st.window_width);
+                if (sample_pack_bytes == 0) {
+                    sample_pack_bytes = st.pack_bytes;
+                }
+            }
+        }
         moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer × %d 层 = %zu slots "
                 "(%.0f MiB，与 %d-slot 的 prefill 共享 bank 同处一块 base)",
                 (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
-                (double) total * (double) layers[0].pack_bytes / 1024.0 / 1024.0,
+                (double) total * (double) sample_pack_bytes / 1024.0 / 1024.0,
                 (int) n_slots);
     }
 

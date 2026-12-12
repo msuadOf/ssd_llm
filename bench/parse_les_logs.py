@@ -33,14 +33,18 @@ class RunMetrics:
     bank: int = 0
     window: int = 0
     prefetch_k: int = 0
+    window_bind_failed: bool = False
     prefill_tps: Optional[float] = None
     decode_tps: Optional[float] = None
     tpot_ms: Optional[float] = None
     n_decode_tokens: Optional[int] = None
     miss: int = 0
+    dec_hits: int = 0
+    dec_misses: int = 0
     bytes_mib: float = 0.0
     pread_ms: float = 0.0
     h2d_ms: float = 0.0
+    pfread: int = 0
     pfskip: int = 0
     pfhit: int = 0
     pfpub: int = 0
@@ -55,6 +59,8 @@ RE_INIT = re.compile(
 RE_DECODE_CACHE = re.compile(
     r"\[les\]\s+decode-cache:\s+on\s+cache=(\d+)\s*\+\s*prefetch=(\d+)"
 )
+RE_DECODE_BIND_FAIL = re.compile(r"\[les\]\s+decode-cache:\s+绑定失败")
+RE_DECODE_STEP = re.compile(r"\[les\]\s+decode\s+#\d+\b.*?\bmiss=(\d+)\s+hit=(\d+)")
 RE_ODIRECT_ON = re.compile(r"\[les\]\s+O_DIRECT\s+已启用")
 RE_NOCACHE_ON = re.compile(r"\[les\]\s+experts\s+读绕过\s+page\s+cache")
 RE_ODIRECT_FALLBACK = re.compile(r"\[les\]\s+O_DIRECT.*回退")
@@ -77,13 +83,15 @@ RE_EVAL = re.compile(
 )
 
 RE_KV_INT = {
+    "pfread": re.compile(r"\bpfread=(\d+)"),
     "pfskip": re.compile(r"\bpfskip=(\d+)"),
     "pfhit": re.compile(r"\bpfhit=(\d+)"),
     "pfpub": re.compile(r"\bpfpub=(\d+)"),
 }
 
 RE_GPU_NAME = re.compile(
-    r"(?:Device\s+0:\s*|GPU:\s*|ggml_metal_device_init:\s+GPU name:\s*)(?P<gpu>[^\r\n,]+)"
+    r"(?:Device\s+0:\s*|GPU=\s*|GPU:\s*|ggml_metal_device_init:\s+GPU name:\s*)"
+    r"(?P<gpu>[^\r\n,]+?)(?=\s+PEAK_VRAM_MIB=|\s*\(|$)"
 )
 RE_PEAK_VRAM = re.compile(r"PEAK_VRAM_MIB=(?P<mib>[0-9.]+)")
 RE_MAC_FOOTPRINT = re.compile(r"(?P<bytes>\d+)\s+peak memory footprint")
@@ -112,6 +120,14 @@ def parse_log_file(path: Path) -> RunMetrics:
         if dc_m:
             m.window = int(dc_m.group(1))
             m.prefetch_k = int(dc_m.group(2))
+
+        if RE_DECODE_BIND_FAIL.search(line):
+            m.window_bind_failed = True
+
+        ds_m = RE_DECODE_STEP.search(line)
+        if ds_m:
+            m.dec_misses += int(ds_m.group(1))
+            m.dec_hits += int(ds_m.group(2))
 
         if RE_ODIRECT_ON.search(line):
             m.direct_io = "O_DIRECT"
@@ -215,8 +231,8 @@ def build_markdown_report(runs: List[RunMetrics], sweep: Optional[SweepStats]) -
         "配置名",
         "设备",
         "Direct I/O",
-        "传输模式",
         "窗口 (c+K)",
+        "Decode 命中率",
         "Prefill (tok/s)",
         "Decode (tok/s)",
         "TPOT (ms)",
@@ -224,22 +240,30 @@ def build_markdown_report(runs: List[RunMetrics], sweep: Optional[SweepStats]) -
         "读盘 (MiB)",
         "pread (ms)",
         "h2d (ms)",
-        "pfskip",
+        "pfread/pfskip",
         "峰值显存/内存 (MiB)",
     ]
     lines.append("| " + " | ".join(headers) + " |")
     lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
 
     for r in runs:
-        win_str = "全驻留 (G0)" if r.bank == 0 else (
-            f"{r.window}+{r.prefetch_k} (bank={r.bank})" if r.window > 0 else f"shared(bank={r.bank})"
-        )
+        if r.bank == 0:
+            win_str = "全驻留 (G0)"
+        elif r.window_bind_failed:
+            win_str = f"FALLBACK-SHARED(原{r.window}+{r.prefetch_k})"
+        elif r.window > 0:
+            win_str = f"{r.window}+{r.prefetch_k} (bank={r.bank})"
+        else:
+            win_str = f"shared(bank={r.bank})"
+
+        dec_tot = r.dec_hits + r.dec_misses
+        hit_str = f"{r.dec_hits / dec_tot * 100.0:.1f}%" if dec_tot > 0 else "-"
         row = [
             r.name,
             r.device,
             r.direct_io,
-            f"{r.transfer} ({r.stage})" if r.stage != "-" else r.transfer,
             win_str,
+            hit_str,
             fmt_opt(r.prefill_tps, 1),
             fmt_opt(r.decode_tps, 2),
             fmt_opt(r.tpot_ms, 2),
@@ -247,7 +271,7 @@ def build_markdown_report(runs: List[RunMetrics], sweep: Optional[SweepStats]) -
             f"{r.bytes_mib:.1f}",
             f"{r.pread_ms:.0f}",
             f"{r.h2d_ms:.0f}",
-            str(r.pfskip),
+            f"{r.pfread}/{r.pfskip}",
             fmt_opt(r.peak_mem_mib, 0),
         ]
         lines.append("| " + " | ".join(row) + " |")
@@ -284,9 +308,10 @@ def write_csv(runs: List[RunMetrics], csv_path: Path) -> None:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "name", "device", "direct_io", "transfer", "stage",
-        "bank", "window", "prefetch_k", "prefill_tps", "decode_tps",
+        "bank", "window", "prefetch_k", "window_bind_failed",
+        "dec_hits", "dec_misses", "prefill_tps", "decode_tps",
         "tpot_ms", "n_decode_tokens", "miss", "bytes_mib",
-        "pread_ms", "h2d_ms", "pfskip", "pfhit", "pfpub", "peak_mem_mib",
+        "pread_ms", "h2d_ms", "pfread", "pfskip", "pfhit", "pfpub", "peak_mem_mib",
     ]
     with csv_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)

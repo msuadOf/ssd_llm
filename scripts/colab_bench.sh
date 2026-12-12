@@ -32,7 +32,8 @@ cmake -B "${BUILD_DIR}" -S "${REPO_ROOT}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF \
-    -DLLAMA_BUILD_SERVER=OFF
+    -DLLAMA_BUILD_SERVER=ON \
+    -DLLAMA_BUILD_UI=OFF
 
 cmake --build "${BUILD_DIR}" --target llama-cli llama-bench llama-perplexity -j "$(nproc)"
 
@@ -67,12 +68,18 @@ run_slot_case() {
     local win="$3"
     local lookahead="$4"
 
+    local pf_on="1"
+    if [[ "${lookahead}" -le 0 ]]; then
+        pf_on="0"
+    fi
+
     echo ""
-    echo ">>> 测试配置 [${label}] bank=${bank} decode_window=${win} lookahead_depth=${lookahead}"
+    echo ">>> 测试配置 [${label}] bank=${bank} decode_window=${win} lookahead_prefetch=${pf_on} depth=${lookahead}"
     LLAMA_MOE_F_NOCACHE=1 \
     LLAMA_MOE_IO_THREADS="${IO_THREADS}" \
     LLAMA_MOE_DECODE_WINDOW="${win}" \
-    LLAMA_MOE_LOOKAHEAD="${lookahead}" \
+    LLAMA_MOE_LOOKAHEAD_PREFETCH="${pf_on}" \
+    LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH="${lookahead}" \
     "${BUILD_DIR}/bin/llama-cli" \
         -m "${MODEL_PATH}" \
         -ngl 999 \

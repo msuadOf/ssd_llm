@@ -111,7 +111,8 @@ subprocess.run([
     "cmake", "-B", cuda_build, "-S", REPO_DIR,
     "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=native",
     "-DCMAKE_BUILD_TYPE=Release",
-    "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", "-DLLAMA_BUILD_SERVER=OFF",
+    "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
+    "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_BUILD_UI=OFF",
 ], check=True)
 subprocess.run([
     "cmake", "--build", cuda_build,
@@ -169,7 +170,16 @@ def run_case(name: str, bank: int, win: int, lookahead: int, sweep_file: str = "
     env["LLAMA_MOE_IO_THREADS"] = str(IO_THREADS)
     if bank > 0:
         env["LLAMA_MOE_DECODE_WINDOW"] = str(win)
-        env["LLAMA_MOE_LOOKAHEAD"] = str(lookahead)
+        if lookahead <= 0:
+            env["LLAMA_MOE_LOOKAHEAD_PREFETCH"] = "0"
+            env["LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH"] = "0"
+        else:
+            env["LLAMA_MOE_LOOKAHEAD_PREFETCH"] = "1"
+            env["LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH"] = str(lookahead)
+    else:
+        env.pop("LLAMA_MOE_DECODE_WINDOW", None)
+        env.pop("LLAMA_MOE_LOOKAHEAD_PREFETCH", None)
+        env.pop("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", None)
     if sweep_file:
         env["LLAMA_MOE_SWEEP"] = sweep_file
 
