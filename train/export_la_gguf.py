@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import struct
 import subprocess
 import sys
@@ -122,9 +123,9 @@ def _tensor_to_ggml_bytes(t: torch.Tensor, use_f16: bool) -> Tuple[Tuple[int, ..
     else:
         raise ValueError(f"Unsupported predictor tensor ndim={t_out.ndim}")
 
-    # 直接通过 untyped_storage 导出底层小端字节流，无需依赖 numpy
+    # 直接通过 data_ptr 导出底层小端字节流，零 numpy 依赖且毫秒级完成
     nbytes = t_out.numel() * t_out.element_size()
-    raw = bytes(t_out.untyped_storage()[:nbytes])
+    raw = ctypes.string_at(t_out.data_ptr(), nbytes) if nbytes > 0 else b""
     return ne, gtype, raw
 
 
