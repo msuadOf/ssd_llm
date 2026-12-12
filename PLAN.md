@@ -1,159 +1,130 @@
-# SSD-LLM 分步开发与实验执行计划（PLAN.md）
+# MFlashKV-MoE (SSD-LLM) 实施与实验执行计划（PLAN.md v2）
 
-> 本文档与 [`DESIGN.md`](./DESIGN.md) 配套，严格对照 `code/ssd_llm` 仓库内的真实源码路径、结构体、函数与行号，将后续开发、训练、缝合与对比评测拆解为 **6 个阶段（Phase 0 ～ Phase 5）**。每完成一个阶段均在 `code/ssd_llm` 独立 Git 仓库中打一次清晰提交（前缀规范：`plan:` / `code:` / `bench:`），做到每步可编译、可回退、有实证指标闭环。
+> 本文档与 [`DESIGN.md`](./DESIGN.md) 严格对齐，锚定已完成的基线进度，并将接下来的**零缺页内存隔离、四级异步 `commitS` 流水线、分阶段时序剖析器、两阶段自蒸馏训练及论文实验矩阵**拆解为 **5 个工程工作包（WP1 ～ WP5）**。每完成一个工作包均通过编译测试、实测指标门槛并独立 Git 提交（前缀：`code:` / `bench:` / `plan:`），模型与结果统一归档至 Google Drive `MyDrive/ssd_llm/`。
 
-## 总体路线概览
+## 0. 已完成基线里程碑回顾
 
-1. **Phase 0：仓库初始化与双平台（M4 Metal / Linux CUDA）原生基线跑通**（已完成仓库建立，紧接着验证本地编译与小模型 `OLMoE` 打包跑通）
-2. **Phase 1：打通诚实 Direct I/O + 补齐 `OLMoE` / `Gemma 4` 流式槽位接线 + 采集未修改 Baseline 数据**
-3. **Phase 2：补齐独立显卡（RTX 4090 CUDA）Pinned Host 环形暂存与异步 H2D 槽位通道**
-4. **Phase 3：升级 C++ 双层无损预取队列 + 实现 `commit2` 提交式前瞻路由图调度（跳过原路由重算）**
-5. **Phase 4：构建通用 PyTorch 2 层前瞻路由训练流水线（4090 服务器 / Colab T4・A100・H100）与 GGUF 一键缝合**
-6. **Phase 5：多模型 × 多内存预算（G0 vs 2/3/4/6 GB）全矩阵消融实验与论文图表整理**
+- **[已完成] 仓库与跨平台底座（Commits `e0961e0` ～ `d9d5427`）**：
+  - 独立仓库 `code/ssd_llm` 锚定 `baseline-les-76819dd`，打通 NVIDIA CUDA 离散显存 `make_alloc_only_buft`、64 KiB 对齐 `CUDA_Host` 锁页暂存池（`pinned_stage_pool`）与 Linux `O_DIRECT` 双描述符通道；
+  - 修复上游 `.dec` 解码窗口预取槽位宽度不一致与 `window_mode` 复位 Bug（`7e4bae2`）；
+  - 建立 **GitHub 代码工作簿同步 + Google Drive (`MyDrive/ssd_llm/{models,checkpoints,results}`)** 跨平台协同架构；
+  - 在 Google Colab NVIDIA L4 上完成 `Qwen3.6-35B-A3B`（统一 `Q4_K` `18.98 GiB`）两轮 `O_DIRECT` 实测，拿到 `B0`（`6.03 tok/s`）、`真 B1`（`W=24: 11.70 tok/s`、`W=32: 13.03 tok/s`）与 `真 B2`（`W=24: 10.44 tok/s`，揭示 1 层未训投机 `+24.5%` 读盘放大、在途重复读与 `23.2%` 丢包反超现象），为后续方案提供了确凿实验起点。
 
-## Phase 0：仓库基线锚定与最小闭环验证
-
-### 目标
-确保独立 Git 仓库 `code/ssd_llm` 基线干净可溯源，先用体量最小、迭代最快的开源纯 MoE 模型 **`allenai/OLMoE-1B-7B-0924`**（16 层，每层 64 专家选 8，Q4 量化后总文件仅约 `4.1 GB`）建立端到端「量化 → LES 打包 → 流式推理」冒烟测试流程。
-
-### 对照源码与具体步骤
-1. **步骤 0.1 — 独立 Git 基线固化（已完成）**
-   - 保留 `tc-mb/llama.cpp-omni` 完整提交记录，远程重命名为 `upstream`，在 `76819dd` 打标签 `baseline-les-76819dd`，切出独立开发主分支 `main`。
-   - 更新 `.gitignore` 忽略后续新增的 `train/outputs/`、`train/data/`、`bench/results/raw/`，保持源码树洁净。
-2. **步骤 0.2 — 本机 Apple M4 Metal 原生编译验证**
-   - 编译命令（仅编译核心目标 `llama-cli`、`llama-bench`、`llama-perplexity`、`llama-quantize`，跳过耗时多媒体前端）：
-     ```bash
-     cmake -B build -DGGML_METAL=ON -DLLAMA_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
-     cmake --build build --target llama-cli llama-bench llama-perplexity llama-quantize -j 8
-     ```
-3. **步骤 0.3 — 远程 `/data2` 或 4090 服务器转换工具链准备**
-   - 在空间充裕的远程 `/data2` 服务器（4.3 TB 空闲）或 4090 服务器上同步 `tools/moe/convert_les_gguf.py` 与 `gguf-py/`；
-   - 按 `tools/moe/convert_les_gguf.py:29–39` 的强制规范（必须用 `--tensor-type` 固定每层 `ffn_gate_exps / ffn_up_exps / ffn_down_exps` 为同一量化类型，**严禁**使用上游残缺的 `llama-quantize --les-experts`），生成并校验 `OLMoE-1B-7B` 与 `Qwen3.6-35B-A3B` 的标准 `.les.gguf` 基线包。
-
-### 阶段验收门槛（Gate 0）
-- `build/bin/llama-cli` 与 `llama-perplexity` 在 Apple M4 上成功编译；
-- `python3 tools/moe/convert_les_gguf.py verify --model plain.gguf --packed les.gguf` 输出 `OK: ... byte-identical`。
-
-## Phase 1：跨平台真 Direct I/O + 全模型槽位接线 + 诚实 Baseline 测绘
+## WP1：零缺页 / 防 Swap 直通 SSD 硬化 + 对标 MFlashKV 的微秒级流水线时序探针
 
 ### 目标
-在动任何算法之前，遵循 **Characterization First（先测准再优化）**：堵死 OS Page Cache 偷缓存文件的漏洞，把快速实验主力 `OLMoE` 和 `Gemma 4` 接入 `LES` 流式槽位，测出最真实的 **G0 / B1 / B2** 基线吞吐、PPL 与 I/O 阻塞占比。
+在动前瞻调度器之前，先把“内存/磁盘边界”和“流水线显微镜”一次性装好：确保在 Linux 与 macOS 上均实现 **0 专家区 `mmap`、0 硬缺页中断（`majflt_decode == 0`）、0 Swap 换页污染**，并能输出 MFlashKV 论文同款的分阶段流水线时序拆解表。
 
-### 对照源码修改清单
-1. **步骤 1.1 — 补齐 Linux / Android `O_DIRECT` 与 macOS `F_NOCACHE` 强校验**
-   - **修改文件**：`src/llama-moe-slot.cpp`
-     - 第 `475–484` 行 `nocache_mode()`：支持与全局 `--direct-io`（`common/arg.cpp:2270` -> `llama_model_params::use_direct_io`）联动；当用户传 `--direct-io` 或 `LLAMA_MOE_F_NOCACHE=1` 时强制开启绕过页缓存，并在 `[les] init` 日志（第 `268` 行）显式打印 `direct_io=F_NOCACHE|O_DIRECT|page_cache` 状态，防止误测。
-     - 第 `510–530` 行 `fd_for()`：新增 `#if defined(__linux__)` 分支，开启 `O_DIRECT` 打开模型文件（若底层文件系统返回 `EINVAL` 则回退并打印警告）。
-     - 第 `533–665` 行 `readv_span()` / `read_expert_directv()`：针对 Linux `O_DIRECT` 的 4096 字节逻辑块对齐要求，检测 `(offset | len | uintptr_t(iov_base)) & 4095`；若全部 4096 对齐则直接零拷贝 `preadv`，否则走每线程预分配的 4096 对齐 `thread_local` 缓冲页（2 MiB `posix_memalign`）一次读入再切分到 3 个 family 槽位。
-2. **步骤 1.2 — 抽取公共流式专家张量加载器并接入 `OLMoE` 与 `Gemma 4`**
-   - **参考模板**：`src/models/qwen35moe.cpp:75–375` 与 `src/models/minicpm5-moe.cpp:45–270` 中完全同构的 `create_routed_tensor` + `(family, bytes_per_expert)` 分组共享 `base` + `.dec` 按层解码窗口视图代码。
-   - **修改文件**：
-     - `src/llama-model.h` / `src/llama-model.cpp`：将上述重复了 3 遍的约 90 行虚拟槽位与 `.dec` 窗口构建代码提炼为 `llama_model` 成员辅助类/函数，避免第 4、第 5 个模型继续复制粘贴；
-     - `src/models/olmoe.cpp`（第 `12–52` 行 `load_arch_tensors`、第 `134–148` 行 `build_arch_graph`）：把 `ffn_gate_exps / ffn_up_exps / ffn_down_exps` 切换为 `create_routed_tensor`，并在 Decode 阶段按 `moe_decode_phase` 选用 `.dec` 视图及挂接 `set_lookahead_pred`；
-     - `src/models/gemma4.cpp`（第 `108–124` 行 `load_arch_tensors`、第 `228–252` 行 `build_arch_graph`）：同样接入 `create_routed_tensor` 与 `.dec` 视图，保留 Gemma 4 特有的 `attn_out -> rms_norm -> scale(1/sqrt(n_embd)) -> mul(ffn_gate_inp_s)` 路由计算链；
-     - `src/llama-model.cpp:1375`：移除 `"moe_expert_predictor is currently supported only for minicpm5_moe"` 的硬编码拦截，放开给 `olmoe`、`qwen35moe`、`qwen4exp`、`gemma4`。
-3. **步骤 1.3 — 编写 `bench/run_baseline_matrix.sh` 采集 M4 基线数据**
-   - 固定测试条件：`LLAMA_MOE_F_NOCACHE=1`、`LLAMA_MOE_LOG_EVERY_STEP=1`，采集 `OLMoE-1B-7B`（及 `Qwen3.6-35B-A3B` Q3_K/Q4_K）在 G0（全驻留）与受限窗口（`c=8, 16, 24, 32`）下的 `tok/s`、`pread_wall`、`pfskip`（验证 22% 丢包现象）以及 `LLAMA_MOE_SWEEP` 导出的原路由跨 1 层 / 跨 2 层未训练重合率。
+### 具体修改文件与源码定位
+1. **专家区零 `mmap` 与防 Swap 锁页硬化**：
+   - `src/llama-mmap.cpp` & `src/llama-model-loader.cpp`（第 `566–582`、`1673–1705` 行）：
+     - 在 macOS 上使 `--direct-io` 对 `llama_file` 同步启用 `fcntl(fd, F_NOCACHE, 1)`；
+     - 当 `moe_region_begin != (size_t)-1` 且仍启用前缀 `mmap` 时，在 `init_mappings` 后立即调用 `mapping->unmap_fragment(moe_region_begin, file->size())` 解除 `[moe_region_begin, EOF)` 的虚拟地址映射，并对 `expert_fd` 调用 `posix_fadvise(fd, moe_region_begin, 0, POSIX_FADV_DONTNEED)` 驱逐历史残留 Page Cache；
+   - `src/llama-moe-slot.cpp`（`init()` 槽位缓冲区初始化处）：
+     - 对主机可寻址槽位缓冲（macOS Metal UMA / CPU）新增 `LLAMA_MOE_MLOCK_SLOTS=1`（及跟随 `--mlock`）支持，对 `.dec` 与 `bank` 槽位池执行 `mlock()` 锁页（失败时打印 `ulimit -l` 提示并安全继续），彻底阻断 macOS `vm_compressor` 或 Linux `kswapd` 将活跃槽位换入 Swap。
+2. **微秒级流水线阶段探针（Pipeline Stage Profiler）**：
+   - `src/llama-moe-slot.h` & `src/llama-moe-slot.cpp`：
+     - 新增 `struct layer_stage_metrics` 与环形采样表（由 `LLAMA_MOE_PROFILE_STAGES=1` 或 `--moe-profile-stages <csv_path>` 激活）；
+     - 精确打点每层 `t_enq`、`t_io_start`、`t_io_end`、`t_h2d_end`、`t_consume` 以及每步 `t_layer_enter[l]` / `t_moe_enter[l]` / `t_layer_exit[l]`；
+     - 在 Decode 起点（warmup 与 prefill 结束后）与终点调用 `getrusage(RUSAGE_SELF)` 精确统计 `majflt_decode` 与 `minflt_decode`；
+     - 自动导出 `pipeline_stages.csv`（逐层逐 Token 明细）并在日志末尾打印汇总指标：
+       `T_window`、`T_queue`、`T_ssd`、`T_h2d`、`T_slack`、`T_stall_join`、`T_stall_sync`、掩盖效率 $\eta_{\text{hide}}$、裕度比 $\rho_{\text{span}}$、带宽负载率 $\theta_{\text{bw}}$ 与 `majflt_decode`。
+3. **评测脚本上下文与剖析升级**：
+   - `scripts/colab_bench.sh`、`scripts/colab_cli_baseline.sh`、`scripts/mac_bench.sh`：默认显式传入 `-c ${CTX_SIZE:-4096}`（防止 `-fit on` 自动占满 256K 上下文虚增 5.3 GiB KV 显存），并接入 `bench/plot_pipeline_timeline.py` 自动汇总各阶段时间占比。
 
-### 阶段验收门槛（Gate 1）
-- `OLMoE-1B-7B` 在 `--moe-slot-bank 0`（G0）与 `--moe-slot-bank 64` + `LLAMA_MOE_DECODE_WINDOW=1`（流式）下的 greedy 输出 token 序列或 WikiText-2 PPL **逐位/数值一致**（误差小于 `1e-4`）；
-- 拿到 `LLAMA_MOE_F_NOCACHE=1` 下的真实 I/O 耗时分解表与 `pfskip` 实测基线。
+### WP1 验收门槛
+- 本机 M4 与 Colab L4 编译通过；跑 `真 B1` / `真 B2` 时 `majflt_decode == 0`，峰值显存回到真实 `3.6～4.3 GiB`（`-c 4096`），且 `pipeline_stages.csv` 能清晰看到 `B2` 的 `T_stall_join`、`T_queue` 与重复读字节计数。
 
-## Phase 2：独立显卡（NVIDIA CUDA：4090 / Colab T4・L4・A100・G4・H100）与 Linux `O_DIRECT` 通道（已完成代码落地）
-
-### 目标与优先级调整
-按最新计划优先打通 **NVIDIA CUDA 全系显卡（RTX 4090 服务器 + Google Colab T4 / L4 / A100 / G4 Blackwell / H100）** 与 **Linux `O_DIRECT`** 流式推理通道（暂不扩展额外模型架构，先把现成支持的 `Qwen3.5/3.6-MoE`、`Qwen4-Exp`、`MiniCPM5-MoE` 在 NV 显卡与 Colab 上跑稳测准）。
-
-### 已落地源码改动清单
-1. **`src/llama-model.h`、`src/llama-model.cpp` & `ggml/src/ggml-cpu/ggml-cpu.cpp`**：
-   - `make_alloc_only_buft` 适配离散 GPU（`!props.caps.buffer_from_host_ptr` 直接返回设备默认 `CUDA` buft，严格满足 `ggml-cuda.cu:1546, 1994` 指针相等断言且绝不落入 `mmap`），并在 `ggml-cpu.cpp` 注册 `"CPU_AllocOnly"` 支持 CPU 回退与混合层卸载；
-   - 修复 `create_tensor_own_alloc` 与 `create_expert_tensor_from_manifest` 的设备解析与实例级 `alloc_only_buft_list` 线程安全问题，公开 `llama_model::use_direct_io()`。
-2. **`src/llama-moe-slot.h` & `src/llama-moe-slot.cpp`**：
-   - 新增 64 KiB 对齐的 `pinned_stage_pool`（优先调用 `ggml_backend_dev_host_buffer_type` 分配 `CUDA_Host` 锁页内存，回退 `posix_memalign`），一举解决 Linux `O_DIRECT` 4 KiB 块对齐要求（克服 `.les.gguf` 32B 对齐限制）与 PCIe Pinned DMA 高速异步上传；
-   - 新增 `expert_fd` 双描述符管理，联动 `LLAMA_MOE_F_NOCACHE` 与 `--direct-io`，对不支持 `O_DIRECT` 的 FUSE/tmpfs 或非整块文件尾自动安全回退；
-   - Apple Metal UMA 保持零拷贝 `preadv` 快路径零退化；离散 GPU 通过 `ggml_backend_tensor_set`（`cudaStreamPerThread` 并发 DMA）上传并独立统计 `h2d` 耗时；
-   - 新增 `scripts/colab_bench.sh` 一键完成 Colab GPU 检测、`/content/drive` 至本地 `/content` 拷贝防坑、CUDA 编译与受限槽位对比评测。
-
-### Colab 计算资源选型分工（配合 Google AI Ultra 内置每月 2,000 CU 额度）
-- **日常 C++ CUDA 流式联调 & 物理突破 15 GB 显存墙演示**：**T4（15 GB，`~1.07 CU/h`）** 或 **L4（22.5 GB，Ada SM89 与 4090 同架构，`~1.54 CU/h`）**；
-- **30B 级模型 `G0` 全显存常驻基线 vs 2～6 GB 受限槽位同卡对比 & Stage B 微调**：**A100 40GB / 80GB（`~5.30 / 6.77 CU/h`）** 或 **G4 RTX PRO 6000 Blackwell（96 GB VRAM + 176 GB RAM，`~8.90–10.05 CU/h`，性价比显著优于 `~18.05 CU/h` 的 H100）**；
-- **防坑铁律**：模型必须拷入 Colab 实例本地 `/content`（约 236 GB ext4 盘）再跑，严禁在 `/content/drive` FUSE 上测 I/O；评测必须开启 `LLAMA_MOE_F_NOCACHE=1` / `--direct-io` 绕过主机大内存 Page Cache。
-
-## Phase 3：双层无损环形预取队列 + MFlashKV 式 `commit2` 图调度
+## WP2：四级解耦异步流水线 + 参数化跨度 `commitS`（默认 $S=2$）C++ 引擎实现
 
 ### 目标
-在 C++ 引擎侧完成「系统管道改造」：彻底消灭 `arm()` 繁忙丢包（`pfskip = 0`），并支持 **跨 2 层提交式前瞻路由（`commit2`）**，使得第 $\ell-2$ 层算出的路由既驱动后台双层异步 I/O，又直接作为第 $\ell$ 层 `build_moe_ffn` 的 `probs_in` 输入（完全跳过第 $\ell$ 层原路由器重算，实现 0 猜错修补）。
+在 C++ 引擎内完整复现 MFlashKV 的承诺式前瞻与四级硬件流水线重叠，消灭在途重复读、消灭 `pfskip` 丢包、解耦 `pread` 与 `h2d` 线程，并打通 `--moe-lookahead-mode {off,spec1,spec2,commit2}` 与 `--moe-lookahead-span S`（$S \in \{1,2,3,4\}$，默认 $2$）。
 
-### 对照源码修改清单
-1. **步骤 3.1 — 新增前瞻模式参数与 GGUF 张量枚举**
-   - **修改文件**：
-     - `include/llama.h:325`、`common/common.h:504`、`common/arg.cpp:2280`：新增 `--moe-lookahead-mode {off,spec1,spec2,commit2}`（环境变量 `LLAMA_ARG_MOE_LOOKAHEAD_MODE`）；
-     - `src/llama-arch.h:400`、`src/llama-arch.cpp:381, 679`：在 `LLM_TENSOR_FFN_GATE_INP_PRED` 旁新增 `LLM_TENSOR_FFN_GATE_INP_LA2`（对应 `"blk.%d.ffn_gate_inp_la2"`）及可选 `LLM_TENSOR_FFN_GATE_INP_LA2_NORM`（`"blk.%d.ffn_gate_inp_la2_norm"`），并注册到 `olmoe`、`qwen35moe`、`qwen4exp`、`gemma4` 的合法张量表。
-2. **步骤 3.2 — 将 `lookahead_expert_prefetch` 改造为常驻线程池 + 多槽环形队列**
-   - **修改文件**：`src/llama-moe-slot.cpp:113–248`
-     - 用容量为 `8` 的环形任务队列替换单布尔 `job_pending`，`arm(target_layer, need_read, keep)` 只要队列未满一律入队（支持第 $\ell$ 层为 $\ell+2$ 入队时，$\ell-1$ 层为 $\ell+1$ 入队的任务仍在并发读盘）；
-     - 将 `worker()` 内每层临时 `std::vector<std::thread> helpers`（第 `231` 行）改为 `init()` 时一次性启动的常驻 I/O 工作线程池（默认 `4` 线程，由 `LLAMA_MOE_IO_THREADS` 控制），消除每 token 40 次创建/销毁操作系统线程的额外开销；
-     - 升级 `predicted` 淘汰保护表（`src/llama-moe-slot.cpp:299`）为同时保护「未来 1 层与未来 2 层」即将消费的已命中专家，防止第 $\ell-1$ 层的预取把第 $\ell-2$ 层刚预取进来的热专家误淘汰。
-3. **步骤 3.3 — 扩展 `set_lookahead_pred` 支持显式 `target_layer` 与跨 2 层 `probs_in` 直通**
-   - **修改文件**：
-     - `src/llama-moe-slot.h:35`、`src/llama-moe-slot.cpp:740, 998`：将 `lookahead_pending` 从无目标层号的单指针扩展为 `struct pending_pred { ggml_tensor * pred_ids; int target_layer; }`，使第 `il` 层的 `process()` 回调可以把预取精准投递给 `target_layer = il + 2`（而非写死的 `layer + 1`，见原第 `998` 行 `pimpl->arm_lookahead(layer + 1, pred)`）；
-     - `src/models/{olmoe,qwen35moe,qwen4exp,gemma4}.cpp` 的 `build_arch_graph`：
-       - 维护 `std::vector<ggml_tensor *> la2_logits(n_layer, nullptr);`；
-       - 在第 `il` 层（当 `il + 2 < n_layer` 且第 `il + 2` 层存在 `ffn_gate_inp_la2`）：
-         1. 对当前层 FFN 前激活施加第 `il + 2` 层的 `ffn_gate_inp_la2_norm`（或复用第 `il + 2` 层的 `ffn_norm` / `hc_ffn_norm`）；
-         2. 乘以 `layers[il + 2].ffn_gate_inp_la2` 得到 `la2_logits[il + 2]`；
-         3. 若为 Decode 模式，计算 `topk_la2 = ggml_argsort_top_k(ctx0, scores_la2, n_expert_used)` 并注册 `moe_slots->set_lookahead_pred(topk_la2, il + 2)`；
-       - 在第 `il >= 2` 层构建 MoE FFN 时：
-         - 若为 `commit2` 模式，直接向 `build_moe_ffn`（`src/llama-graph.cpp:1525`）传入 `gate_inp = nullptr, probs_in = la2_logits[il]`，**彻底跳过当前层原路由器计算**！
-         - 若为 `spec2` 对照消融模式，则仍传入原 `gate_inp = layers[il].ffn_gate_inp, probs_in = nullptr`，用于定量测量「提前 2 层投机 vs 提前 2 层提交」的系统停顿差距。
+### 具体修改文件与源码定位
+1. **命令行开关与前瞻张量注册**：
+   - `include/llama.h`、`common/common.h`、`common/arg.cpp`：新增 `--moe-lookahead-mode {off,spec,commit}` 与 `--moe-lookahead-span <1..4>`（保留 `spec1`/`spec2`/`commit2` 快捷别名）；
+   - `src/llama-arch.h`、`src/llama-arch.cpp`：新增前瞻路由器张量枚举：
+     - `LLM_TENSOR_FFN_GATE_INP_LA`（`blk.%d.ffn_gate_inp_la.weight`，线性头）
+     - `LLM_TENSOR_FFN_GATE_INP_LA_NORM`（`blk.%d.ffn_gate_inp_la_norm.weight`，可选独立 RMSNorm）
+     - `LLM_TENSOR_FFN_GATE_INP_LA_DOWN` / `UP`（`blk.%d.ffn_gate_inp_la_down/up.weight`，可选低秩残差瓶颈 MLP 头）
+     注册至 `qwen35moe`、`olmoe`、`gemma4`、`qwen4exp`、`minicpm5_moe`；
+   - `src/llama-model.cpp`：放开模型加载器对前瞻张量的架构限制，读取 `les.moe.layout` 中的 `"predictor": {"kind": "committed_lookahead", "scope": S}` 元数据自动匹配默认跨度 $S$。
+2. **四级解耦流水线与在途合并（核心重构 `src/llama-moe-slot.cpp`）**：
+   - **多槽环形任务队列**：将 `lookahead_expert_prefetch` 的单布尔槽升级为容量 `16` 的 `std::deque<prefetch_batch>`，彻底令 `pfskip == 0`；
+   - **逐专家在途状态表与 Join**：在 `layer_state` 中新增 `std::vector<int32_t> expert_inflight_slot`（初始化 `-1`）与 `std::condition_variable inflight_cv`。
+     - `claim_slot_in_window` 认领槽位时同步设置 `expert_inflight_slot[e] = slot` 及 `pin_until_step[slot] = cur_step`（保护跨 $S$ 层已就绪/在途专家不被中间层淘汰）；
+     - 若主线程 `process(layer)` 到达时发现所需专家 `expert_inflight_slot[e] >= 0`，**绝不重新发起第二次 `pread`**，而是直接等待该专家 `publish_slot_in_window` 完成并记入 `T_stall_join`；
+   - **`pread` 与 `h2d` 双级线程池解耦**：
+     - 常驻 `nvme_reader_pool`（`4～8` 线程，启动时创建一次）：从环形任务队列取缺失专家，`O_DIRECT` / `F_NOCACHE` `pread` 至 `pinned_stage_pool` 槽位；在 UMA 路径直接零拷贝发布，在 CUDA 离散显存路径推入 `h2d_ready_queue` 后立刻去读下一个专家；
+     - 常驻 `h2d_uploader_pool`（`1～2` 线程，独立 `cudaStreamPerThread`）：消费 `h2d_ready_queue`，将单专家连续块异步 DMA 拷入 `.dec` 显存槽位，同步完成后归还 `pinned_stage_pool` 槽位并触发 `publish_slot_in_window` + `inflight_cv.notify_all()`；
+   - **发射置顶**：在 `process(il)` 中，进入函数后**第一时间先触发 `arm_lookahead(il + S, pred_ids)`**，再处理当前第 `il` 层的槽位映射或 `join`。
+3. **跨 $S$ 层提交式计算图接线（`qwen35moe.cpp` 首发，同步接入 `olmoe.cpp`）**：
+   - `src/models/qwen35moe.cpp`（`build_arch_graph`）：
+     - 维护 `std::vector<ggml_tensor *> committed_logits(n_layer, nullptr);`；
+     - 在第 `il` 层算完 `attn_post_norm`（及残差 `ffn_residual`）后，若 `il + S < n_transformer_layers` 且启用了 `spec` 或 `commit`：
+       计算第 `target = il + S` 层的前瞻 logits（若模型带重训 `ffn_gate_inp_la` 则用重训头，否则支持回退使用 `layers[target].ffn_gate_inp` 做未训消融 `B3`！），在 Decode 时取 `ggml_argsort_top_k(..., n_expert_used)` 通过 `moe_slots->set_lookahead_pred(topk, target)` 绑定到第 `il` 层槽位算子提前发射；
+     - 当循环到达第 `il >= S` 层的 `build_layer_ffn` 时：若模式为 `commit`，直接向 `build_moe_ffn` 传入 `gate_inp = nullptr, probs_in = committed_logits[il]`，**完全跳过原路由器且保证 Prefill/Decode 一致、0 废读、0 Fix-up**！
+   - 同步抽取公共流式槽位加载辅助函数接入 `src/models/olmoe.cpp`（16 层 64 选 8，`4.1 GB`），以便用 `OLMoE-1B-7B` 极速验证训练与推理闭环。
 
-### 阶段验收门槛（Gate 3）
-- 用初始化为原路由器权重的伪 `ffn_gate_inp_la2` 测试包跑通 `--moe-lookahead-mode commit2`：
-  - 日志显示 `pfskip=0`（0 丢包）；
-  - 在 `commit2` 模式下，一旦窗口容量 `w >= 2 * n_expert_used` 且单层读盘耗时小于两层 GPU 计算时间，第 $\ell \ge 2$ 层的**关键路径未命中数（`miss=`）降至接近 0**（所有读取均转移到后台 `pfread=` 并被两层计算完全掩盖）！
+### WP2 验收门槛
+- 在未重训权重回退下直接跑 `Qwen3.6-35B-A3B` 的 `--moe-lookahead-mode commit --moe-lookahead-span 2`（先验测试系统流水线本身）：
+  - `pfskip == 0`，重复读盘次数 `dup_reads == 0`，无效投机废读 `wasted_pf_bytes == 0`；
+  - 对比 `真 B1` 与 `真 B2`，观察纯系统级 `commit2` 的每步读盘量回落至与 `B1` 相当、且关键路径暴露 I/O 时间被双层流水线显著削减！
 
-## Phase 4：通用 2 层前瞻路由训练套件（4090 / Colab）与 GGUF 缝合
-
-### 目标
-在 `code/ssd_llm/train/` 下构建一套**模型无关（Model-Agnostic）、配置驱动**的 PyTorch 重训练与导出工具链，适配你提供的 **4090 服务器** 与 **Google Colab（T4 / A100 / H100）**，先把 `OLMoE-1B-7B` 训通并验证 PPL 无损恢复，再平推到 `Qwen3.6-35B-A3B`、`Gemma-4-26B-A4B`（及 `Qwen4-35B-A3B`）。
-
-### 目录结构与具体步骤
-在 `code/ssd_llm/train/` 下建立以下精简文件（文件名全部采用简单英文单词、中文注释与文档）：
-- `train/README.md`：4090 服务器与 Colab（T4/A100/H100）环境一键启动说明；
-- `train/adapters.py`：统一封装不同 HuggingFace MoE 架构的钩子适配器（`OLMoEAdapter`、`Qwen35MoEAdapter`、`Gemma4MoEAdapter`、`Qwen4ExpAdapter`），通过 PyTorch `register_forward_pre_hook` / 模块替换统一暴露每一层的 `(pre_ffn_hidden, ffn_norm_fn, router_module)`，实现**换模型只换一行 `--model-id`，不改一行训练循环代码**；
-- `train/train_lookahead_router.py`：
-  - **Stage A（路由器 KL 蒸馏）**：支持 `--load-in-4bit`（NF4 冻结主干 + FP32 可训前瞻头 `la2_routers`），在单张 24 GB 4090 或 Colab A100（`OLMoE` 甚至在免费 Colab T4）上跑混合校准数据集（FineWeb-Edu + SmolTalk + StarCoder 子集），实时打印每层的 **Top-8 专家集合重合率（Recall@8）** 与 **路由 KL 散度**；
-  - **Stage B（提交式端到端 LM + KL 联合恢复）**：将第 $\ell \ge 2$ 层路由硬切换为 `la2_routers(sg(h_{l-2}))` 的输出驱动真实专家前向，冻结全量专家权重（确保 GGUF 已打包的量化专家字节无需重排重算！），仅微调 `la2_routers` + 每层 `ffn_norm`（及可选共享专家/注意力轻量 LoRA），把提交式路由下的 WikiText-2 PPL 恢复到与原模型持平；
-- `train/export_la2_gguf.py`：将训练好的 `la2_routers` 权重导出为独立小体积 `predictor_la2.gguf`（仅 `2 MB ～ 85 MB`）；
-- `tools/moe/convert_les_gguf.py`（扩展约 40 行）：让 `pack` 与 `attach` 子命令同时支持 `ffn_gate_inp_la2.weight` 与 `"predictor": {"kind": "committed_lookahead", "scope": 2}` 元数据写入，**1 分钟内无损拼接到已有 `.les.gguf`**；
-- `train/colab_train_la2.ipynb`：专为 Google Colab 准备的一键运行 Notebook（自动检测 T4 / A100 / H100 显存并选择 BF16 或 NF4 配置，训完自动导出 `.gguf` 到 Google Drive）。
-
-### 模型推进梯度（由快到重，稳扎稳打）
-1. **第一棒（快速打通闭环）**：`allenai/OLMoE-1B-7B-0924`（16 层，7B 总参 / 1B 激活）—— 在单张 4090 或 Colab A100 上 1～2 小时即可跑完 Stage A + Stage B 全流程，快速检验「KL 蒸馏 vs Stage B 联合微调」对 PPL 的恢复幅度。
-2. **第二棒（主力 30B 级单流架构）**：`Qwen/Qwen3.6-35B-A3B`（40 层，256 专家选 8）与 `google/gemma-4-26B-A4B`（30 层，128 专家选 8）—— 验证跨模型架构通用性。
-3. **第三棒（前沿混合架构冲刺）**：`Qwen/Qwen4-35B-A3B`（40 层，4 流超连接 + Gated DeltaNet + QSA + PLE）—— 验证在最新超连接混合稀疏模型上的 2 层前瞻路由效果。
-
-### 阶段验收门槛（Gate 4）
-- 导出的 `la2.gguf` 通过 `convert_les_gguf.py attach` 缝合进基线 `.les.gguf`；
-- 在 `llama-perplexity` 评测中，`--moe-lookahead-mode commit2`（使用重训后的 2 层提交路由）相比未重训直接跨 2 层硬提交，WikiText-2 PPL 显著回落并逼近原版基线（PPL 相对差距控制在 `1%～2%` 以内，显著优于粗暴裁剪 Top-$k$）。
-
-## Phase 5：多平台全矩阵评测、端侧可移植验证与论文沉淀
+## WP3：两阶段自蒸馏（Self-Distillation）重训练与 GGUF 无损缝合套件（`train/`）
 
 ### 目标
-产出完整的系统性能与算法精度实验矩阵，支撑毕业论文核心章节与图表。
+构建支持 **`OLMoE-1B-7B`（快速验证）** 与 **`Qwen3.6-35B-A3B`（30B 级主力）** 的两阶段自蒸馏训练流水线，全部路由专家 100% 冻结，检查点与导出的 `la2` 路由器权重自动持久化到 Google Drive `MyDrive/ssd_llm/{checkpoints,models}/`，1 分钟 `attach` 进现有 `.les.gguf`。
 
-### 具体实验清单
-1. **实验 1 — 内存/显存梯度对比（Apple M4 24 GB UMA + RTX 4090 24 GB CUDA）**：
-   - 在强制 `LLAMA_MOE_F_NOCACHE=1` / `O_DIRECT` 下，固定提示词长度与生成长度（如 `pp512 + tg256`），扫描总专家缓存预算 **1.5 GB / 2.0 GB / 3.0 GB / 4.0 GB / 6.0 GB** vs **G0 全驻留**，对比 `B1 (off)`、`B2 (spec1)`、`B3 (spec2)`、`Ours (commit2)` 四条曲线的 Decode `tok/s` 与 TPOT P50/P99。
-2. **实验 2 — I/O 掩盖率与流水线剖析（Breakdown）**：
-   - 提取 `[les]` 探针输出的 `bytes=`（关键路径阻塞读字节）、`readall=`（含后台预取总读字节）、`pread_wall=`、`pfskip=`、`h2d_ns=`，绘制每 token 延迟拆解堆叠柱状图，直观证明 **2 层提交式流水线将关键路径 I/O 等待压缩至接近 0**。
-3. **实验 3 — 精度与通用性消融表**：
-   - 汇总 `OLMoE-1B-7B`、`Gemma-4-26B-A4B`、`Qwen3.6-35B-A3B`（及 `Qwen4-35B-A3B`）在原版、未训练跨 2 层、Stage A 仅 KL 蒸馏、Stage B 端到端联合微调下的 WikiText-2 PPL、HellaSwag / MMLU 子集准确率与每层 Top-$k$ 重合率曲线。
-4. **实验 4 — 边缘端（Vulkan / Linux / 骁龙 Android 交叉编译）便携性验证**：
-   - 验证同一份 C++ 源码在 `-DGGML_VULKAN=ON`（模拟核显/端侧通用 GPU）及 Android NDK 交叉编译下零依赖构建通过，证明无特定厂商 NPU 强耦合。
+### 具体文件规划（`code/ssd_llm/train/`）
+1. **`train/arch_hooks.py`（模型钩子与前瞻头模块）**：
+   - 定义 `LookaheadRouterBank`（支持 `--head-type {linear,mlp}`、可配置跨度 `--span S`，默认 `S=2`，使用原层 `ffn_norm` 与原路由器权重热启动初始化）；
+   - 实现 `Qwen35MoEHookAdapter`（适配 HuggingFace `Qwen/Qwen3.6-35B-A3B`）与 `OLMoEHookAdapter`（适配 `allenai/OLMoE-1B-7B-0924`）：
+     - **采集模式（Stage A）**：单次 Teacher 前向提取所有层的 `(sg(h_{l-S}^{post_attn}), z_l^{orig})`；
+     - **承诺替换模式（Stage B）**：monkey-patch 第 $\ell \ge S$ 层 MoE 模块的门控入口，使其直接消费 `LookaheadRouterBank[l](sg(h_{l-S}))` 的 Top-$k$ 索引与门控权重（带 Straight-Through 梯度通路），全量专家参数 `requires_grad_(False)`。
+2. **`train/distill_stage_a.py`（Stage A：全层并行路由分布 + Top-$k$ 自蒸馏）**：
+   - 支持 `--load-in-4bit` / `--load-in-8bit` / `bf16` 加载冻结主干（单张 24 GB 4090 或 Colab L4/A100 均可直接跑 `Qwen3.6-35B-A3B` 的 Stage A！）；
+   - 流式加载校准混合语料（FineWeb-Edu + SmolTalk + 代码 + 中文子集），单步同时反传全部 $L-S$ 个前瞻头的 $\tau^2 D_{\text{KL}} + \alpha \mathcal{L}_{\text{TopK-CE}}$；
+   - 每 200 步记录逐层 `Recall@8`、`Top-1 一致率` 与 `KL` 曲线，并自动保存检查点至 `MyDrive/ssd_llm/checkpoints/`。
+3. **`train/distill_stage_b.py`（Stage B：端到端输出 Logits 自蒸馏功能补偿）**：
+   - 双前向（或预先缓存 Teacher Top-128 稀疏输出 Logits 以省去一半显存与算力！——**关键显存优化**：提前离线缓存校准集 Teacher 的 Top-128 输出 token 概率只需几百 MB，Stage B 训练时无需同时驻留两份模型，单张 Colab A100 40GB/80GB 或 G4 96GB 即可轻松跑通 35B MoE 的端到端自蒸馏！）；
+   - 优化 $\tau_{\text{out}}^2 D_{\text{KL}}(P_{\text{teacher}} \| P_{\text{commit}}) + \beta \mathcal{L}_{\text{CE}} + \lambda \mathcal{L}_{\text{StageA}}$，仅更新 `LookaheadRouterBank`（及可选每层 `ffn_norm` 向量）。
+4. **`train/export_la_gguf.py` & `tools/moe/convert_les_gguf.py` 扩展**：
+   - 将训练好的 `LookaheadRouterBank` 导出为 `Qwen3.6-35B-A3B-la2.gguf`（约 `76 MiB`）；
+   - 扩展 `convert_les_gguf.py` 的 `read_predictor` / `attach` 支持 `ffn_gate_inp_la*.weight` 与 `"predictor": {"kind": "committed_lookahead", "scope": S}`，在不重跑量化的前提下 60 秒内字节级拼接生成 `Qwen3.6-35B-A3B-q4k-la2.les.gguf` 并存入云盘 `MyDrive/ssd_llm/models/`。
+5. **`notebooks/colab_train_la2.ipynb`**：
+   - 纳入 GitHub 仓库的 Colab 直连训练工作簿（一键挂载云盘、拉取最新代码、断点续训 Stage A + Stage B、自动导出并 `attach` 生成带 `la2` 的 `.les.gguf` 写回云盘）。
 
-## 下一步立即行动项（从 Phase 0.2 & Phase 1.1 开始）
+### WP3 验收门槛
+- 先在 `OLMoE-1B-7B` 上 1 小时内跑通 Stage A + Stage B + `attach` + C++ `commit2` 端到端闭环，验证 `llama-perplexity` WikiText-2 PPL 相比未训硬提交大幅恢复（相对原模型 $\Delta\text{PPL} \le 1.5\%$）；
+- 随后在 Colab A100 / G4（或 4090 服务器）完成 `Qwen3.6-35B-A3B` 的 Stage A + Stage B 自蒸馏与 `.les.gguf` 缝合。
 
-设计文档与路线图落盘提交后，我们的第一步实操非常明确：
-1. 在本机 M4 上先跑一次 `cmake` 编译，确认 `code/ssd_llm` 基线 `llama-cli` / `llama-perplexity` 正常构建；
-2. 紧接着着手实施 **Phase 1.1（全平台 Direct I/O 强化）** 与 **Phase 1.2（接入 `OLMoE` 流式槽位）**，同时你可以在 4090 服务器或 Colab 上准备第一个小模型 `OLMoE-1B-7B` 的环境。
+## WP4：对标 MFlashKV 的流水线时序评估与自适应调优实验（Span $S$ × 异构窗口 $W_\ell$）
+
+### 目标
+用 WP1 埋好的微秒级时序探针，系统性检验流水线各阶段重叠是否合理，并用数据驱动流水线参数调优（产出论文中最具说服力的系统剖析章节）。
+
+### 实验与调优闭环步骤
+1. **分阶段延迟瀑布图 / 甘特图实测（Colab L4 & 本地 M4 Metal & 4090 NVMe）**：
+   - 在同一硬件上对比 `B1 (off)`、`B2 (spec1)`、`B3 (spec2 未提交)`、`Ours (commit2)` 的每层时间分解（$T_{\text{comp}}, T_{\text{queue}}, T_{\text{ssd}}, T_{\text{h2d}}, T_{\text{stall\_join}}, T_{\text{stall\_sync}}$）。
+2. **前瞻跨度扫描实验（$S \in \{1, 2, 3\}$ 合理性检验）**：
+   - 测量跨度从 $S=1 \to 2 \to 3$ 时：
+     - 系统侧掩盖效率 $\eta_{\text{hide}}$ 与裕度比 $\rho_{\text{span}}$ 的提升曲线；
+     - 算法侧自蒸馏后 `Recall@8` 与 WikiText-2 PPL 随跨度 $S$ 的衰减曲线；
+     - 找到 **“系统延时掩盖收益 vs 跨层预测精度损失” 的帕累托最优跨度 $S^\star$**（定量验证 $S=2$ 在哪些硬件/微批下已完全掩盖，哪些场景下 $S=3$ 或异构窗口更优）。
+3. **非均匀按层窗口调优（解决 `L0/L1` 起始边界与浅层高 Miss）**：
+   - 基于实测逐层未命中率 $m_\ell$，用动态规划/贪心分配器自动生成总槽位数严格相等的 `LLAMA_MOE_LAYER_WINDOWS`（例如把总预算 `40 × 24 = 960` 槽重分配为 `L0,L1=80`，`L2..L5=36`，深层 `L10..L35=18`），实测对比均匀窗口 vs 非均匀窗口下的 $\theta_{\text{bw}}$ 下降幅度与端到端 TPOT 收益。
+
+## WP5：论文全矩阵消融实验（吞吐、尾延迟、内存预算、PPL 与下游精度）
+
+在固定 `-c 4096`、`majflt_decode == 0`（真 `O_DIRECT` / `F_NOCACHE` + `mlock`）和同一份量化专家字节下，完成三大论文主表与配图：
+1. **主表 1（跨显存/内存预算 `2.0 GB / 3.0 GB / 4.0 GB / 6.0 GB` vs `G0` 全驻留）**：在 Colab L4/T4/A100、4090 服务器与本地 Apple M4 Mac 上对比 `B0 / B1 / B2 / B3 / Ours (commit2 + 非均匀窗口)` 的 Prefill TTFT、Decode tok/s、TPOT P50/P99 与关键路径暴露 I/O 占比。
+2. **主表 2（自蒸馏精度消融表）**：对比 `Original (G0/B1)`、`Untrained Commit-2`、`Stage A Only (Linear vs MLP)`、`Stage A + Stage B (Output-Logit Self-Distillation)` 在 WikiText-2 PPL、C-Eval / MMLU / GSM8K / HumanEval 子集上的精度保持率。
+3. **主图 3（对标 MFlashKV 的流水线阶段重叠剖析图）**：展示四级解耦流水线下 `GPU Compute`、`NVMe O_DIRECT Read`、`Pinned H2D DMA` 三条硬件轨道的重叠占空比与 $T_{\text{slack}}$ 分布。
+
+## 执行推进顺序
+
+按“**先装显微镜与零缺页隔离 $\to$ 再通 C++ 四级 `commitS` 流水线 $\to$ 小模型 1 小时训通自蒸馏闭环 $\to$ 35B 主力模型自蒸馏与流水线时序调优**”的节奏稳步推进：
+1. **第一步（立即启动 WP1 + WP2）**：先在本机完成零缺页硬化、分阶段微秒级时序探针与四级解耦 `commitS` C++ 流水线改造，本机编译验证后在未训权重上先实测验证 `pfskip=0`、`dup_reads=0`、`majflt_decode=0` 与阶段重叠探针输出；
+2. **第二步（启动 WP3）**：编写 `train/` 两阶段自蒸馏套件，先在 `OLMoE-1B-7B` 上极速打通 Stage A + Stage B + `attach` 验证 PPL 恢复，再在 Colab A100/G4 或 4090 上训练 `Qwen3.6-35B-A3B` 的 `la2` 路由器并写入云盘；
+3. **第三步（启动 WP4 + WP5）**：基于探针采集的数据评估 $S=1,2,3$ 与非均匀窗口重叠效率，定型最优配置并产出全套论文图表。
