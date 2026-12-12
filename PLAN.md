@@ -1,6 +1,6 @@
-# MFlashKV-MoE (SSD-LLM) 实施计划与标准化测试矩阵（PLAN.md v3）
+# MFlashKV-MoE (SSD-LLM) 实施计划与标准化测试矩阵（PLAN.md v3.1）
 
-> 本文档与 [`DESIGN.md`](./DESIGN.md)（v3）配套，融合对 `MFlashKV`（arXiv:2612.09588）、`TurboFieldfare` 与 `InferSSD` 的审计修正，明确 **WP1 ～ WP5 工程开发路线** 与 **T1 ～ T6 全维度测试对照清单**。
+> 本文档与 [`DESIGN.md`](./DESIGN.md)（v3.1）配套，融合对 `MFlashKV`（arXiv:2612.09588）、`TurboFieldfare`、`InferSSD` 及 `ggml` 调度器源码的形式化排雷修正，明确 **WP1 ～ WP5 工程开发路线** 与 **T1 ～ T6 全维度测试对照清单**。
 
 ## 一、五个工程工作包（WP1 ～ WP5）
 
@@ -11,14 +11,16 @@
 2. **`UMA-Direct` 跨平台统一零拷贝修补**：
    - 识别 Apple Metal UMA 与 Vulkan `eIntegratedGpu` UMA（修复 `ggml-vulkan` UMA 缓冲被误判为非主机缓冲导致的 LPDDR5X→LPDDR5X 假独显双倍拷贝，以及 `llama-moe-slot.cpp:1846` 在 Linux/Android UMA 开启 `O_DIRECT` 时退回 `stage_pool + memcpy` 的缺陷），统一走 `16 KiB` 对齐直写 GPU 槽位 `preadv`。
 3. **对标 MFlashKV 图 14/15/16 的微秒级时序与带宽探针（`LLAMA_MOE_PROFILE_STAGES=1`）**：
-   - 精确拆分 `Model Compute`、`Exposed Selection / Sync Bubble`、`Exposed SSD Read Stall`（`T_stall_join + T_stall_sync` 与 `Read Stall %`）、`Hidden I/O`、每层 `T_slack`、重复读/废读字节及 `majflt_decode`，固定默认评测上下文 `-c 4096`。
+   - 精确拆分 `Model Compute`、`Exposed Selection / Sync Bubble`、`Exposed SSD Read Stall`（含跨层队列排队延迟 $T_{\text{queue}}$、`T_stall_waveA + T_stall_waveB` 与 `Read Stall %`）、`Hidden I/O`、每层 `T_slack`、重复读/废读字节及 `majflt_decode`，固定默认评测上下文 `-c 4096`。
 
-### WP2：双窗口分离 `commitS` 流水线 + 同层 Wave-A/B 垫刀 + Prefill 尾部预热 + LFU-Aging
-1. **双窗口正交异步流水线（修正 Selection 阻塞源层 MoE 问题）**：
-   - 容量 16 无丢包环形预取队列（`pfskip = 0`）+ 逐专家 `kInFlight` 预订槽位与在途 Join（`dup_reads = 0`）；
-   - 独显路径解耦常驻 `nvme_reader_pool` 与独立 `cudaStream` `h2d_uploader_pool`；UMA 路径绑定 E-core 直写共享槽位并配合事件门控（`MTLSharedEvent` / 跨层批次提交）压低 CPU–GPU 同步气泡。
-2. **同层两波次粗粒度重叠（Wave-A `Shared + Hit` $\parallel$ I/O $\to$ Wave-B `Miss`）**：
-   - 升级 `llama-moe-slot.cpp` 与 `build_moe_ffn`，让常驻共享专家与已命中路由专家无需等待在途读盘先行计算，将有效掩盖窗口从 `2.0` 层扩展至约 `2.7` 层。
+### WP2：双范式无气泡 `commitS` 流水线 + 双水位安全 Wave-A/B + Prefill 尾部预热 + LFU-Aging
+1. **双窗口正交无锁死前端与逐专家微流水（消除 4 类调度气泡）**：
+   - 容量 16 无丢包环形预取队列（`pfskip = 0`）+ 逐专家 `kInFlight` 预订槽位与在途 Join（`dup_reads = 0`），显式处理稳态跨层 I/O 队列接力 $t_{\text{io\_start}}(\ell) = \max(t_{\text{enq}}(\ell), t_{\text{io\_end}}(\ell-1))$；
+   - **独显路径（`Discrete-Staged`）**：`stream_compute` 在 `LA` 后记录 `cudaEvent ev_la` 而不阻塞 `L-2 MoE` 提交；`nvme_reader_pool` 每读完 **1 个专家**立即推入 `h2d_queue` 由独立 `stream_h2d` 并发 `cudaMemcpyAsync`（逐专家 `pread/H2D` 微流水，将整层拉取耗时从 $m_\ell(t_{\text{ssd}}+t_{\text{h2d}})$ 压缩至 $m_\ell t_{\text{ssd}} + t_{\text{h2d}}$）；
+   - **统一内存路径（`UMA-Direct`）**：采用 **双命令缓冲流水提交（Split-Commit Pipelining）**——`CB_A(L-2 Att + LA)` 触发 `MTLSharedEvent / VkSemaphore` 后立即 `commit`（绝不 `waitUntilCompleted`），`CB_B(L-2 MoE)` 紧随预提交进同一硬件队列，唤醒 E-Core 在 `~2 µs` 内发射零拷贝 `preadv`，吃满 99% `L-2 MoE` 掩盖窗。
+2. **同步权重置换 + 双水位单调事件门控两波次重叠（`Shared` 零等待 $\to$ `Wave-A` 水位 `2*seq+1` $\to$ `Wave-B` 水位 `2*seq+2`）**：
+   - 升级 `llama-moe-slot.cpp` 与 `build_moe_ffn`：常驻 **Shared Expert** 在 `L Att` 后绝对零等待先行计算；路由专家按 `[Hit 排前 | Miss 排后]` **同步重排 `(permuted_slot_ids[8], permuted_weights[8])`** 严防门控权重错位；
+   - 引入双水位事件门控：稳态 $n_{\text{miss}} \le K_B$ 时规划期直接置 `2*seq+1` 实现 `Routed Wave-A` 零等待；突发冷步 $n_{\text{miss}} > K_B$ 时 I/O 池优先读完溢出到 `Wave-A` 的缺失专家再推进 `2*seq+1`，100% 根除固定切分下的 DMA 脏读竞态。
 3. **Prefill 尾部零 I/O 种子预热（消除前 20 步冷启动悬崖）+ LFU-Aging 缓存与偏斜配额**：
    - 在 Prefill 末尾 $x=32..64$ 个 Token 结束切换至 Decode 时，不再盲目把 `.dec` 清成空表，而是将 Prefill 尾部高频专家从内存中的 Prefill Bank 零 I/O 提升至 `.dec` 窗口；
    - 实现 `LFU-Aging`（频次 + 衰减 + 预订世代保护）替换策略与基于实测未命中分布的非均匀层配额生成器（重点保护无前驱的 `L0, L1` 与浅层谷底）。
