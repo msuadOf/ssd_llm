@@ -269,7 +269,7 @@ def run_case(name: str, bank: int, win: int, lookahead: int,
 
     cmd = [
         llama_cli, "-m", str(LOCAL_LES_PATH), "-ngl", "999",
-        "--direct-io",
+        "--direct-io", "--no-jinja",
         "-p", PROMPT_TEXT, "-n", str(N_PREDICT), "--temp", "0", "-no-cnv",
     ]
     if bank > 0:

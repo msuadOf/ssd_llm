@@ -109,6 +109,7 @@ run_slot_case() {
             -p "${PROMPT}" \
             -n "${N_PREDICT}" \
             --temp 0 \
+            --no-jinja \
             -no-cnv 2>&1 | tee "${log_file}"
     echo "[bench_meta] GPU=${GPU_SHORT} GIT_COMMIT=${GIT_SHA}" >> "${log_file}"
 }
