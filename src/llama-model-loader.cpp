@@ -2009,7 +2009,7 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
-        // unmap offloaded tensors and metadata
+        // unmap offloaded tensors, metadata, and any trailing streaming MoE expert region
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
@@ -2017,6 +2017,12 @@ bool llama_model_loader::load_all_data(
                 mapping->unmap_fragment(0, mmap_used.first);
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
+                } else if (idx == 0 && moe_region_begin != (size_t) -1 && moe_region_begin < mapping->size()) {
+                    mapping->unmap_fragment(moe_region_begin, mapping->size());
+                }
+                if (idx == 0 && moe_region_begin != (size_t) -1 && moe_region_begin < mapping->size()) {
+                    // 强制确保流式专家区 [moe_region_begin, EOF) 彻底解除虚拟地址映射（0 VMA）
+                    mapping->unmap_fragment(moe_region_begin, mapping->size());
                 }
             }
         }

@@ -1316,9 +1316,10 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         const gguf_context * gctx = ml.metadata;
         const int key_layout = gguf_find_key(gctx, "les.moe.layout");
         if (key_layout >= 0) {
-            if (arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN4EXP) {
+            if (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_OLMOE &&
+                arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN4EXP) {
                 throw std::runtime_error(
-                    "an LES expert layout without a slot bank is currently supported only for minicpm5_moe and qwen4exp");
+                    "an LES expert layout without a slot bank is currently supported only for qwen35moe, olmoe, minicpm5_moe and qwen4exp");
             }
             les_check_requires(gctx);
             pimpl->moe_packed = llama_moe_experts::from_layout(
@@ -1344,8 +1345,9 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     }
 
     if (pimpl->moe_experts) {
-        if (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN4EXP) {
-            throw std::runtime_error("MoE experts currently supports only qwen35moe, minicpm5_moe and qwen4exp");
+        if (arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_OLMOE &&
+            arch != LLM_ARCH_MINICPM5_MOE && arch != LLM_ARCH_QWEN4EXP) {
+            throw std::runtime_error("MoE experts currently supports only qwen35moe, olmoe, minicpm5_moe and qwen4exp");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
@@ -1377,13 +1379,12 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
             (bytes_all * (size_t) kMoeSlotBankRamBaseline) / 1024.0 / 1024.0);
     }
 
-    // The trained predictor feeds lookahead prefetch, which only exists with a slot bank.
+    // 支持在流式模式（--moe-slot-bank > 0）与全驻留对拍模式（G0）下启用训练好的前瞻路由预测头。
     if (params.moe_expert_predictor) {
-        if (!moe_slot_bank_enabled()) {
-            throw std::runtime_error("moe_expert_predictor needs a slot bank (--moe-slot-bank)");
-        }
-        if (arch != LLM_ARCH_MINICPM5_MOE) {
-            throw std::runtime_error("moe_expert_predictor is currently supported only for minicpm5_moe");
+        if (arch != LLM_ARCH_MINICPM5_MOE &&
+            arch != LLM_ARCH_QWEN35MOE    &&
+            arch != LLM_ARCH_OLMOE) {
+            throw std::runtime_error("moe_expert_predictor is currently supported only for minicpm5_moe, qwen35moe, and olmoe");
         }
     }
 
@@ -2243,21 +2244,47 @@ int32_t llama_model::moe_slot_bank_size() const {
 }
 
 bool llama_model::moe_expert_predictor_enabled() const {
-    return params.moe_expert_predictor && moe_slot_bank_enabled() && hparams.n_layer > hparams.n_layer_dense_lead &&
-        layers[hparams.n_layer_dense_lead].ffn_gate_inp_pred != nullptr;
+    if (!params.moe_expert_predictor) {
+        return false;
+    }
+    for (uint32_t il = hparams.n_layer_dense_lead; il < hparams.n_layer; ++il) {
+        if (layers[il].ffn_gate_inp_pred != nullptr ||
+            (layers[il].ffn_gate_inp_la_up != nullptr && layers[il].ffn_gate_inp_la_down != nullptr)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 ggml_backend_buffer_type_t llama_model::moe_expert_predictor_buft() const {
-    // The _prev weights are optional; the plain predictor weights are not.
     for (uint32_t il = hparams.n_layer_dense_lead; il < hparams.n_layer; ++il) {
-        if (layers[il].ffn_gate_inp_pred_prev) {
+        if (layers[il].ffn_gate_inp_la_up && layers[il].ffn_gate_inp_la_up->buffer) {
+            return ggml_backend_buffer_get_type(layers[il].ffn_gate_inp_la_up->buffer);
+        }
+        if (layers[il].ffn_gate_inp_pred_prev && layers[il].ffn_gate_inp_pred_prev->buffer) {
             return ggml_backend_buffer_get_type(layers[il].ffn_gate_inp_pred_prev->buffer);
         }
-        if (layers[il].ffn_gate_inp_pred) {
+        if (layers[il].ffn_gate_inp_pred && layers[il].ffn_gate_inp_pred->buffer) {
             return ggml_backend_buffer_get_type(layers[il].ffn_gate_inp_pred->buffer);
         }
     }
     return nullptr;
+}
+
+int32_t llama_model::moe_commit_span() const {
+    const char * s = std::getenv("LLAMA_MOE_COMMIT_SPAN");
+    if (s && *s) {
+        const int v = std::atoi(s);
+        return std::max<int32_t>(0, std::min<int32_t>(v, 4));
+    }
+    if (params.moe_expert_predictor) {
+        const auto it = gguf_kv.find("les.moe.commit_span");
+        if (it != gguf_kv.end() && !it->second.empty()) {
+            const int v = std::atoi(it->second.c_str());
+            return std::max<int32_t>(0, std::min<int32_t>(v, 4));
+        }
+    }
+    return 0;
 }
 
 int32_t llama_model::moe_experts_layer_count() const {

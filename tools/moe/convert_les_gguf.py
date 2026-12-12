@@ -77,13 +77,8 @@ ALL_FAMILIES = SPLIT_FAMILIES + (GATE_UP_FAMILY,)
 # 一个族在一个专家内的对齐。K 量化的 block 是 32 元素，字节数天然是 32 的倍数；
 # 引擎侧的 slot 读取依赖这个前提。
 TENSOR_ALIGN = 32
-# 张量数据的对齐，写进 general.alignment。
-#
-# 必须让每个专家的读落在页边界上：一个专家的字节数（expert_stride）在常见量化下
-# 是 4096 的倍数，只有区间起点也对齐到 4096，每次读才正好覆盖整数个页。按 GGUF
-# 默认的 32 字节对齐，起点会落在任意页偏移，每个专家的读都要多触一页并在首尾各
-# 做一段半页拷贝。
-REGION_ALIGN = 4096
+# 张量数据的默认对齐（16 KiB = 16384 B），同时满足 Apple Silicon 16 KiB 页边界与 Linux O_DIRECT 4 KiB 块边界。
+REGION_ALIGN = 16384
 
 LAYOUT_KIND = "expert_major_packed"
 LAYOUT_VERSION = 1
@@ -147,27 +142,45 @@ def read_predictor(path: Path, arch: str, model: GGUFReader) -> list[tuple[str, 
                                 "this predictor is not a plain refit of the model router")
             continue
 
-        if rest not in ("ffn_gate_inp_pred.weight", "ffn_gate_inp_pred_prev.weight"):
+        valid_pred_names = (
+            "ffn_gate_inp_pred.weight",
+            "ffn_gate_inp_pred.bias",
+            "ffn_gate_inp_pred_prev.weight",
+            "ffn_gate_inp_la_up.weight",
+            "ffn_gate_inp_la_up.bias",
+            "ffn_gate_inp_la_down.weight",
+            "ffn_gate_inp_la_down.bias",
+        )
+        if rest not in valid_pred_names:
             raise PackError(f"unexpected predictor tensor: {name}")
-        if tensor.tensor_type != GGMLQuantizationType.F32:
-            raise PackError(f"{name}: expected F32, got {tensor.tensor_type.name}")
-        # 形状必须与主模型的 router 一致：一个预测该层 router 的线性层。
+        if tensor.tensor_type not in (GGMLQuantizationType.F32, GGMLQuantizationType.F16):
+            raise PackError(f"{name}: expected F32 or F16, got {tensor.tensor_type.name}")
         router = f"blk.{layer}.ffn_gate_inp.weight"
         if router not in model_tensors:
             raise PackError(f"{name}: model has no {router} to check the shape against")
-        if tuple(int(v) for v in tensor.shape) != tuple(int(v) for v in model_tensors[router].shape):
-            raise PackError(f"{name}: shape {tuple(tensor.shape)} does not match {router} "
-                            f"{tuple(model_tensors[router].shape)}")
+        r_shape = tuple(int(v) for v in model_tensors[router].shape)  # (n_embd, n_expert)
+        t_shape = tuple(int(v) for v in tensor.shape)
+        if rest in ("ffn_gate_inp_pred.weight", "ffn_gate_inp_pred_prev.weight") and t_shape != r_shape:
+            raise PackError(f"{name}: shape {t_shape} does not match {router} {r_shape}")
+        if rest in ("ffn_gate_inp_pred.bias", "ffn_gate_inp_la_down.bias") and t_shape != (r_shape[1],):
+            raise PackError(f"{name}: bias shape {t_shape} does not match n_expert ({r_shape[1]},)")
+        if rest == "ffn_gate_inp_la_up.weight" and (len(t_shape) != 2 or t_shape[0] != r_shape[0]):
+            raise PackError(f"{name}: shape {t_shape} first dim must match n_embd {r_shape[0]}")
+        if rest == "ffn_gate_inp_la_down.weight" and (len(t_shape) != 2 or t_shape[1] != r_shape[1]):
+            raise PackError(f"{name}: shape {t_shape} second dim must match n_expert {r_shape[1]}")
         if name in seen:
             raise PackError(f"duplicate predictor tensor: {name}")
         seen.add(name)
-        # 显式拷贝：reader 出作用域后 memmap 可能失效
         out.append((name, np.array(tensor.data), tensor.tensor_type))
 
     if not out:
         raise PackError(f"predictor {path} carries no tensors to pack")
-    if not any(n.endswith("ffn_gate_inp_pred.weight") for n, _, _ in out):
-        raise PackError(f"predictor {path} has only _prev weights")
+    has_primary = any(
+        n.endswith("ffn_gate_inp_pred.weight") or n.endswith("ffn_gate_inp_la_up.weight")
+        for n, _, _ in out
+    )
+    if not has_primary:
+        raise PackError(f"predictor {path} has neither ffn_gate_inp_pred.weight nor ffn_gate_inp_la_up.weight")
     return out
 
 
@@ -285,7 +298,7 @@ def interleave(families: list[tuple[str, "object", int, int]], n_expert: int) ->
 # pack
 # ---------------------------------------------------------------------------------------------
 
-def build_layout(experts: dict[int, list], n_expert: int, n_expert_used: int) -> dict:
+def build_layout(experts: dict[int, list], n_expert: int, n_expert_used: int, region_align: int = REGION_ALIGN) -> dict:
     layers = []
     for layer in sorted(experts):
         families = layer_layout(experts[layer])
@@ -314,7 +327,7 @@ def build_layout(experts: dict[int, list], n_expert: int, n_expert_used: int) ->
         })
     return {
         "layout": LAYOUT_KIND,
-        "alignment": REGION_ALIGN,
+        "alignment": int(region_align),
         "defaults": {"n_expert_used": n_expert_used},
         "layers": layers,
     }
@@ -391,11 +404,12 @@ def check_layout(layout: dict, tensors: dict | None) -> None:
         return
 
     # 常驻张量必须全部排在专家区之前：加载期的预读上界取第一个专家区的偏移。
+    region_align = int(layout.get("alignment", 4096))
     first_carrier = min(int(tensors[name].data_offset) for name in carriers)
-    if first_carrier % REGION_ALIGN:
+    if first_carrier % region_align:
         raise PackError(
-            f"expert region starts at {first_carrier}, not a multiple of {REGION_ALIGN}; "
-            f"tensor data would be written with general.alignment={REGION_ALIGN}")
+            f"expert region starts at {first_carrier}, not a multiple of {region_align}; "
+            f"tensor data would be written with general.alignment={region_align}")
     for name, info in tensors.items():
         if name in carriers:
             continue
@@ -463,14 +477,16 @@ def pack(args: argparse.Namespace) -> int:
     if out.exists() and not args.force:
         raise PackError(f"output exists: {out} (pass --force to overwrite)")
 
+    region_align = int(args.align)
+    if region_align < 4096 or (region_align & (region_align - 1)) != 0:
+        raise PackError(f"--align must be a power of 2 >= 4096, got {region_align}")
     source = GGUFReader(src)
     experts, resident, arch, n_expert, n_expert_used = scan(source)
-    layout = build_layout(experts, n_expert, n_expert_used)
+    layout = build_layout(experts, n_expert, n_expert_used, region_align=region_align)
     check_layout(layout, None)
 
     writer = GGUFWriter(out, arch, use_temp_file=True)
-    # 所有张量按 REGION_ALIGN 对齐，专家区的起点才会是页对齐的（见 REGION_ALIGN 的说明）。
-    writer.add_custom_alignment(REGION_ALIGN)
+    writer.add_custom_alignment(region_align)
 
     # KV：原样搬运，但去掉三类：
     #   GGUF.*           - reader 暴露的伪字段，不是真 KV
@@ -525,6 +541,8 @@ def pack(args: argparse.Namespace) -> int:
     writer.add_uint32("les.moe.version", LAYOUT_VERSION)
     writer.add_array("les.moe.requires", REQUIRES)
     writer.add_string("les.moe.pipeline", PIPELINE_LABEL)
+    if args.span is not None and args.span > 0:
+        writer.add_uint32("les.moe.commit_span", int(args.span))
     writer.add_string("les.moe.layout", json.dumps(layout, separators=(",", ":")))
 
     # 常驻张量在前：加载期的预读上界 = 第一个专家区的偏移。
@@ -591,26 +609,33 @@ def attach(args: argparse.Namespace) -> int:
     arch = str(source.fields["general.architecture"].contents())
 
     names = [t.name for t in source.tensors]
-    already = [n for n in names if n.endswith("ffn_gate_inp_pred.weight")
-               or n.endswith("ffn_gate_inp_pred_prev.weight")]
-    if already:
-        raise PackError(f"{src} already carries predictor tensors (e.g. {already[0]})")
+    already = [n for n in names if (".ffn_gate_inp_pred." in n or ".ffn_gate_inp_la_" in n
+               or n.endswith("ffn_gate_inp_pred_prev.weight"))]
+    if already and not args.replace_predictor:
+        raise PackError(f"{src} already carries predictor tensors (e.g. {already[0]}); pass --replace-predictor to replace")
 
     pred = read_predictor(pred_path, arch, source)
+    old_layout = json.loads(str(source.fields["les.moe.layout"].contents()))
+    region_align = int(args.align) if args.align is not None else int(old_layout.get("alignment", REGION_ALIGN))
+    old_layout["alignment"] = region_align
 
     writer = GGUFWriter(out, arch, use_temp_file=True)
-    writer.add_custom_alignment(REGION_ALIGN)
+    writer.add_custom_alignment(region_align)
 
     from gguf import GGUFValueType
     for name, field in source.fields.items():
         if name.startswith("GGUF."):
             continue
-        # 构造器和 add_custom_alignment 已经写了这两个
-        if name in ("general.architecture", "general.alignment"):
+        if name in ("general.architecture", "general.alignment", "les.moe.layout", "les.moe.commit_span"):
             continue
         vtype = field.types[0]
         subtype = field.types[-1] if vtype == GGUFValueType.ARRAY else None
         writer.add_key_value(name, field.contents(), vtype, sub_type=subtype)
+    writer.add_string("les.moe.layout", json.dumps(old_layout, separators=(",", ":")))
+    if args.span is not None and args.span > 0:
+        writer.add_uint32("les.moe.commit_span", int(args.span))
+    elif "les.moe.commit_span" in source.fields and (args.span is None):
+        writer.add_uint32("les.moe.commit_span", int(source.fields["les.moe.commit_span"].contents()))
 
     def put(tensor):
         writer.add_tensor(tensor.name, tensor.data, raw_shape=tensor.data.shape,
@@ -618,7 +643,10 @@ def attach(args: argparse.Namespace) -> int:
 
     # 预测器插在第一个载体之前，保住「第一个专家区的偏移 = 预读上界」这个前提。
     inserted = False
+    already_set = set(already)
     for tensor in source.tensors:
+        if tensor.name in already_set:
+            continue
         if not inserted and is_carrier(tensor.name):
             for name, data, dtype in pred:
                 writer.add_tensor(name, data, raw_shape=data.shape, raw_dtype=dtype,
@@ -737,8 +765,11 @@ def probe(args: argparse.Namespace) -> int:
         "layout": layout.get("layout"),
         "n_layer": len(per_layer),
         "bytes_per_slot_total": sum(x["bytes_per_slot"] for x in per_layer),
+        "alignment": int(layout.get("alignment", 4096)),
+        "commit_span": int(reader.fields["les.moe.commit_span"].contents())
+        if "les.moe.commit_span" in reader.fields else 0,
         "resident_bytes": resident_bytes,
-        "resident_page_aligned": resident_bytes % REGION_ALIGN == 0,
+        "resident_page_aligned": resident_bytes % int(layout.get("alignment", 4096)) == 0,
         "expert_bytes": sum(int(by_name[name].n_bytes) for name in carrier_names),
         "layers": per_layer,
     }
@@ -755,6 +786,12 @@ def main() -> int:
     p_pack.add_argument("--model", required=True, help="source gguf with inline experts")
     p_pack.add_argument("--out", required=True, help="output gguf")
     p_pack.add_argument("--force", action="store_true", help="overwrite the output")
+    p_pack.add_argument(
+        "--align", type=int, default=REGION_ALIGN,
+        help="page/block alignment in bytes (default: 16384 for 16 KiB Apple Silicon + 4 KiB O_DIRECT)")
+    p_pack.add_argument(
+        "--span", type=int, default=None,
+        help="optional committed lookahead routing span S (1..4) stored as les.moe.commit_span")
     p_pack.add_argument(
         "--predictor", default=None,
         help="trained expert predictor gguf to pack into the same file (stays resident)")
@@ -773,11 +810,14 @@ def main() -> int:
     p_pack.set_defaults(func=pack)
 
     p_attach = commands.add_parser(
-        "attach", help="merge a trained expert predictor into an existing LES gguf "
+        "attach", help="merge a trained 1-layer or 2-layer lookahead head into an existing LES gguf "
                        "(byte copy, no requantization)")
     p_attach.add_argument("--packed", required=True, help="LES gguf to attach to")
-    p_attach.add_argument("--predictor", required=True, help="trained expert predictor gguf")
+    p_attach.add_argument("--predictor", required=True, help="trained expert predictor / lookahead gguf")
     p_attach.add_argument("--out", required=True, help="output gguf")
+    p_attach.add_argument("--span", type=int, default=None, help="committed lookahead span S (1..4)")
+    p_attach.add_argument("--align", type=int, default=None, help="override alignment (default: preserve or 16384)")
+    p_attach.add_argument("--replace-predictor", action="store_true", help="replace existing predictor tensors")
     p_attach.add_argument("--force", action="store_true", help="overwrite the output")
     p_attach.set_defaults(func=attach)
 

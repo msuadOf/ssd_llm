@@ -182,8 +182,19 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
             // used only to prefetch. Kept f32; it is a small file next to the experts.
             layer.ffn_gate_inp_pred = create_tensor(
                     tn(LLM_TENSOR_FFN_GATE_INP_PRED, "weight", i), {n_embd, n_expert}, TENSOR_NOT_REQUIRED);
+            layer.ffn_gate_inp_pred_b = create_tensor(
+                    tn(LLM_TENSOR_FFN_GATE_INP_PRED, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
             layer.ffn_gate_inp_pred_prev = create_tensor(
                     tn(LLM_TENSOR_FFN_GATE_INP_PRED_PREV, "weight", i), {n_embd, n_expert}, TENSOR_NOT_REQUIRED);
+            if (const ggml_tensor * la_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_INP_LA_UP, "weight", i).str().c_str())) {
+                const int64_t la_rank = la_meta->ne[1];
+                if (la_rank > 0) {
+                    layer.ffn_gate_inp_la_up     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_LA_UP,   "weight", i), {n_embd,  la_rank }, TENSOR_NOT_REQUIRED);
+                    layer.ffn_gate_inp_la_up_b   = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_LA_UP,   "bias",   i), {la_rank          }, TENSOR_NOT_REQUIRED);
+                    layer.ffn_gate_inp_la_down   = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_LA_DOWN, "weight", i), {la_rank, n_expert}, TENSOR_NOT_REQUIRED);
+                    layer.ffn_gate_inp_la_down_b = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_LA_DOWN, "bias",   i), {n_expert         }, TENSOR_NOT_REQUIRED);
+                }
+            }
 
             layer.ffn_down_exps = create_routed_tensor(
                 tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp_layer, n_embd, n_expert}, 0);
@@ -354,16 +365,19 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
     // It only decides what to prefetch; the real router still picks the experts, so the
     // output does not depend on whether it is on. Without the trained weights the next
     // block's own router answers the same question, which is the plain LES behaviour.
+    const int  commit_s    = model.moe_commit_span();
+    const bool commit_prefill = []() {
+        const char * e = std::getenv("LLAMA_MOE_COMMIT_PREFILL");
+        return e && *e && e[0] != '0';
+    }();
+    const bool commit_active = (commit_s > 0) && (moe_decode_phase || ubatch.n_tokens == 1 || commit_prefill);
+    const int  la_span     = commit_active ? commit_s : 1;
     const bool lookahead   = moe_slots && moe_slots->lookahead_prefetch_enabled();
     const bool trained     = model.moe_expert_predictor_enabled();
-    // `_prev` state is only read by the trained head; keep it for every ubatch (prefill
-    // included) so the first decode step already has the last prefill token.
     const bool keep_prev   = lookahead && trained && !cparams.warmup;
     const bool predict     = lookahead && ubatch.n_tokens == 1;
+    std::vector<ggml_tensor *> committed_logits((size_t) std::max<int64_t>(0, n_layer), nullptr);
 
-    // current_prev: the previous token's ffn_norm per block. Two banks, one per ubatch parity:
-    // each ubatch reads the bank the previous ubatch wrote and writes the other, so no row is
-    // read and written by the same graph regardless of the order the backend runs the nodes.
     ggml_tensor * prev_state   = nullptr;
     ggml_tensor * prev_rd_rows = nullptr;
     ggml_tensor * prev_wr_rows = nullptr;
@@ -382,17 +396,24 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
         }
     }
 
-    // Predict block `target`'s experts from the ffn_norm of block target-1 (`x`).
-    // With the trained head:
-    //   sigmoid(W_pred[target] * x [+ W_prev[target] * ffn_norm_target(t-1)]) + exp_probs_b[target]
-    // Without it, block `target`'s own router scores `x`, which is what the plain LES
-    // does. Both mirror build_moe_ffn: the transform matches `gating_op` and the bias is
-    // added after it, because the real router ranks on the biased scores.
-    auto build_prediction = [&](ggml_tensor * x, int target) -> ggml_tensor * {
+    auto build_lookahead_logits = [&](ggml_tensor * x, int target) -> ggml_tensor * {
         const auto & tgt = model.layers[target];
-        ggml_tensor * logits;
-        if (trained) {
+        ggml_tensor * logits = nullptr;
+        if (trained && tgt.ffn_gate_inp_la_up && tgt.ffn_gate_inp_la_down) {
+            ggml_tensor * h = build_lora_mm(tgt.ffn_gate_inp_la_up, x);
+            if (tgt.ffn_gate_inp_la_up_b) {
+                h = ggml_add(ctx0, h, tgt.ffn_gate_inp_la_up_b);
+            }
+            h = ggml_silu(ctx0, h);
+            logits = build_lora_mm(tgt.ffn_gate_inp_la_down, h);
+            if (tgt.ffn_gate_inp_la_down_b) {
+                logits = ggml_add(ctx0, logits, tgt.ffn_gate_inp_la_down_b);
+            }
+        } else if (trained && tgt.ffn_gate_inp_pred) {
             logits = ggml_mul_mat(ctx0, tgt.ffn_gate_inp_pred, x);
+            if (tgt.ffn_gate_inp_pred_b) {
+                logits = ggml_add(ctx0, logits, tgt.ffn_gate_inp_pred_b);
+            }
             if (prev_state && tgt.ffn_gate_inp_pred_prev) {
                 ggml_tensor * xprev = ggml_get_rows(ctx0, prev_state,
                         ggml_view_1d(ctx0, prev_rd_rows, 1, (size_t) target * prev_rd_rows->nb[0]));
@@ -404,6 +425,11 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
                 ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
             }
         }
+        return logits;
+    };
+
+    auto build_topk_from_logits = [&](ggml_tensor * logits, int target, int topk_n) -> ggml_tensor * {
+        const auto & tgt = model.layers[target];
         ggml_tensor * scores;
         switch ((llama_expert_gating_func_type) hparams.expert_gating_func) {
             case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
@@ -419,7 +445,7 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
         if (tgt.ffn_exp_probs_b) {
             scores = ggml_add(ctx0, scores, tgt.ffn_exp_probs_b);
         }
-        return ggml_cont(ctx0, ggml_argsort_top_k(ctx0, scores, moe_slots->lookahead_prefetch_depth()));
+        return ggml_cont(ctx0, ggml_argsort_top_k(ctx0, scores, topk_n));
     };
 
     for (int il = 0; il < n_layer; ++il) {
@@ -483,11 +509,24 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
                 ggml_view_1d(ctx0, prev_wr_rows, 1, (size_t) il * prev_wr_rows->nb[0])));
         }
 
+        const int target_la = il + la_span;
+        ggml_tensor * next_topk = nullptr;
+        if ((commit_active || predict) && target_la < n_layer && model.layers[target_la].ffn_gate_inp) {
+            ggml_tensor * la_logits = build_lookahead_logits(cur, target_la);
+            if (commit_active) {
+                committed_logits[(size_t) target_la] = la_logits;
+                ggml_build_forward_expand(gf, la_logits);
+            }
+            if (predict) {
+                const int k_want = commit_active ? (int) n_expert_used : moe_slots->lookahead_prefetch_depth();
+                next_topk = build_topk_from_logits(la_logits, target_la, k_want);
+                ggml_build_forward_expand(gf, next_topk);
+            }
+        }
+
         if ((uint32_t) il < hparams.n_layer_dense_lead) {
-            // a dense block has no per-layer CPU op to carry the prediction, so the next
-            // (MoE) block's prediction gets an op of its own
-            if (predict && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp) {
-                ggml_tensor * hand_off = moe_slots->build_lookahead_only(ctx0, build_prediction(cur, il + 1), il + 1);
+            if (next_topk && moe_slots) {
+                ggml_tensor * hand_off = moe_slots->build_lookahead_only(ctx0, next_topk, target_la);
                 if (hand_off) {
                     ggml_build_forward_expand(gf, hand_off);
                 }
@@ -499,18 +538,22 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
                     NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
-            // the prediction for block il+1 rides on this block's slot-mapping CPU op
-            ggml_tensor * prediction = nullptr;
-            if (predict && il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp) {
-                prediction = build_prediction(cur, il + 1);
-                ggml_build_forward_expand(gf, prediction);
-            }
             if (moe_slots) {
-                moe_slots->set_lookahead_pred(prediction);
+                moe_slots->set_lookahead_pred(next_topk, target_la);
             }
 
-            // LES：decode 用每层独立的窗口张量（base 上的 view），prefill 用共享窗口。
-            // 两者 ne[2] 不同，必须按阶段选。
+            // 常驻 Shared Expert 提前发射进槽位门控前的 GPU Split (CB-A)
+            ggml_tensor * ffn_shexp = nullptr;
+            if (model.layers[il].ffn_gate_shexp) {
+                ffn_shexp = build_ffn(cur,
+                        model.layers[il].ffn_up_shexp,   NULL, NULL,
+                        model.layers[il].ffn_gate_shexp, NULL, NULL,
+                        model.layers[il].ffn_down_shexp, NULL, NULL,
+                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                cb(ffn_shexp, "ffn_shexp", il);
+                ggml_build_forward_expand(gf, ffn_shexp);
+            }
+
             const auto & L = model.layers[il];
             ggml_tensor * p_up   = moe_decode_phase && L.ffn_up_exps_dec      ? L.ffn_up_exps_dec      : L.ffn_up_exps;
             ggml_tensor * p_gate = moe_decode_phase && L.ffn_gate_exps_dec    ? L.ffn_gate_exps_dec    : L.ffn_gate_exps;
@@ -528,18 +571,11 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il,
-                    nullptr,
+                    committed_logits[(size_t) il],
                     p_gu);
             cb(moe_out, "ffn_moe_out", il);
 
-            if (model.layers[il].ffn_gate_shexp) {
-                ggml_tensor * ffn_shexp = build_ffn(cur,
-                        model.layers[il].ffn_up_shexp,   NULL, NULL,
-                        model.layers[il].ffn_gate_shexp, NULL, NULL,
-                        model.layers[il].ffn_down_shexp, NULL, NULL,
-                        NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
-                cb(ffn_shexp, "ffn_shexp", il);
-
+            if (ffn_shexp) {
                 moe_out = ggml_add(ctx0, moe_out, ffn_shexp);
                 cb(moe_out, "ffn_out", il);
             }

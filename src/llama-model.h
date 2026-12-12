@@ -300,9 +300,14 @@ struct llama_layer {
     // ff MoE
     struct ggml_tensor * ffn_gate_inp      = nullptr;
     struct ggml_tensor * ffn_gate_inp_s    = nullptr; // gemma4
-    // trained expert predictor: an approximate router used for lookahead prefetch only
+    // trained expert predictor / MFlashKV-MoE committed lookahead heads (1-layer linear or 2-layer bottleneck MLP)
     struct ggml_tensor * ffn_gate_inp_pred      = nullptr;
+    struct ggml_tensor * ffn_gate_inp_pred_b    = nullptr;
     struct ggml_tensor * ffn_gate_inp_pred_prev = nullptr;
+    struct ggml_tensor * ffn_gate_inp_la_up     = nullptr;
+    struct ggml_tensor * ffn_gate_inp_la_up_b   = nullptr;
+    struct ggml_tensor * ffn_gate_inp_la_down   = nullptr;
+    struct ggml_tensor * ffn_gate_inp_la_down_b = nullptr;
     struct ggml_tensor * ffn_gate_exps     = nullptr;
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
@@ -709,6 +714,9 @@ struct llama_model {
     /// Buffer type of the predictor weights; the per-context `_prev` state lives there too.
     /// Only valid when moe_expert_predictor_enabled().
     ggml_backend_buffer_type_t moe_expert_predictor_buft() const;
+    /// 承诺前瞻路由跨度 S（0 = 关闭承诺前瞻，保持原生路由；1..4 = 在第 l-S 层决策并旁路第 l 层原生路由）。
+    /// 优先读取环境变量 `LLAMA_MOE_COMMIT_SPAN`，否则当启用 `--moe-expert-predictor` 时读取 GGUF 元数据 `les.moe.commit_span`。
+    int32_t moe_commit_span() const;
     /// 每层 decode 窗口宽度（slot 数），0 = 未启用。
     /// 由 `LLAMA_MOE_DECODE_WINDOW` 决定（`auto` = bank / MoE 层数）。
     int32_t moe_decode_window() const;

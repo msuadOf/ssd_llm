@@ -3029,9 +3029,10 @@ static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
         } else if (device->uma) {
-            // Fall back to host memory type
-            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+            // UMA 设备优先请求同时具备 DeviceLocal + HostVisible + HostCoherent 的统一映射堆，确保 buf->ptr 常驻可直写
+            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                       vk::MemoryPropertyFlagBits::eDeviceLocal});
         } else if (device->disable_host_visible_vidmem) {
             if (device->allow_sysmem_fallback) {
                 buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
@@ -17101,11 +17102,57 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+static ggml_backend_buffer_type_t ggml_backend_vk_reg_buffer_type_alloc_only(size_t device) {
+    return ggml_backend_vk_buffer_type(device);
+}
+
+static void * ggml_backend_vk_tensor_uma_host_ptr(const ggml_tensor * tensor) {
+    if (!tensor) {
+        return nullptr;
+    }
+    const ggml_tensor * root = tensor;
+    size_t view_extra = 0;
+    while (root->view_src) {
+        view_extra += root->view_offs;
+        root = root->view_src;
+    }
+    ggml_backend_buffer_t buffer = root->buffer;
+    if (!buffer || !ggml_backend_buffer_is_vk(buffer) || !root->data) {
+        return nullptr;
+    }
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+    if (!buf_ctx || !buf_ctx->dev_buffer) {
+        return nullptr;
+    }
+    vk_buffer & buf = buf_ctx->dev_buffer;
+    if (!buf->device || !buf->device->uma || !buf->ptr) {
+        return nullptr;
+    }
+    const vk::MemoryPropertyFlags req =
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    if ((buf->memory_property_flags & req) != req) {
+        return nullptr;
+    }
+    const size_t base_off = (size_t) ((const uint8_t *) root->data - (const uint8_t *) vk_ptr_base);
+    return (uint8_t *) buf->ptr + base_off + view_extra;
+}
+
+static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_buffer_type_alloc_only") == 0) {
+        return (void *) ggml_backend_vk_reg_buffer_type_alloc_only;
+    }
+    if (strcmp(name, "ggml_backend_vk_tensor_uma_host_ptr") == 0) {
+        return (void *) ggml_backend_vk_tensor_uma_host_ptr;
+    }
+    return nullptr;
+}
+
 static const struct ggml_backend_reg_i ggml_backend_vk_reg_i = {
     /* .get_name         = */ ggml_backend_vk_reg_get_name,
     /* .get_device_count = */ ggml_backend_vk_reg_get_device_count,
     /* .get_device       = */ ggml_backend_vk_reg_get_device,
-    /* .get_proc_address = */ NULL,
+    /* .get_proc_address = */ ggml_backend_vk_reg_get_proc_address,
 };
 
 ggml_backend_reg_t ggml_backend_vk_reg() {

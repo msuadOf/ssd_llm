@@ -184,13 +184,13 @@ struct llama_file::impl {
     std::string fname;
 #else
     impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false) : fname(fname) {
-#ifdef __linux__
-        // Try unbuffered I/O for read only
+#if defined(__linux__) || (defined(__APPLE__) && defined(F_NOCACHE))
+        // Try unbuffered / page-cache-bypassing I/O for read only
         if (use_direct_io && std::strcmp(mode, "rb") == 0) {
             if (init_fd()) {
                 return;
             }
-            LLAMA_LOG_WARN("Failed to open file '%s' with error: %s. Falling back to buffered I/O",
+            LLAMA_LOG_WARN("Failed to open file '%s' for direct I/O (%s). Falling back to buffered I/O",
                            fname, strerror(errno));
         }
 #endif
@@ -206,10 +206,37 @@ struct llama_file::impl {
             fstat(fd, &file_stats);
 
             size = file_stats.st_size;
-            alignment = file_stats.st_blksize;
+            alignment = file_stats.st_blksize > 0 ? (size_t) file_stats.st_blksize : 4096;
 
             off_t ret = lseek(fd, 0, SEEK_SET);
             if (ret == -1) {
+                throw std::runtime_error(format("seek error: %s", strerror(errno)));
+            }
+            return true;
+        }
+        return false;
+    }
+#elif defined(__APPLE__) && defined(F_NOCACHE)
+    bool init_fd() {
+        fd = open(fname.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd != -1) {
+            if (fcntl(fd, F_NOCACHE, 1) != 0) {
+                close(fd);
+                fd = -1;
+                return false;
+            }
+            struct stat file_stats{};
+            if (fstat(fd, &file_stats) != 0) {
+                close(fd);
+                fd = -1;
+                return false;
+            }
+            size = (size_t) file_stats.st_size;
+            const long pg = sysconf(_SC_PAGESIZE);
+            alignment = pg > 0 ? (size_t) pg : 16384;
+            if (lseek(fd, 0, SEEK_SET) == -1) {
+                close(fd);
+                fd = -1;
                 throw std::runtime_error(format("seek error: %s", strerror(errno)));
             }
             return true;

@@ -1634,48 +1634,60 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 
+    const bool use_wave_ab_split =
+        moe_decode_phase &&
+        moe_slots && moe_slots->uses_layer(il) && moe_slots->matmul_split() > 0 &&
+        type_op == LLM_FFN_SILU &&
+        !weight_before_ffn && down_exps &&
+        (gate_up_exps != nullptr || (gate_exps != nullptr && up_exps != nullptr)) &&
+        !gate_up_exps_b && !up_exps_b && !gate_exps_b && !down_exps_b &&
+        !up_exps_s && !gate_exps_s && !down_exps_s &&
+        (int) n_expert_used > moe_slots->matmul_split();
+
     ggml_tensor * selected_experts_mm = selected_experts;
-    if (moe_slots && moe_slots->uses_layer(il)) {
+    ggml_tensor * weights_for_split   = weights;
+    if (use_wave_ab_split) {
+        ggml_tensor * slot_and_perm = moe_slots->build_slot_and_perm_tensor(ctx0, selected_experts, il);
+        cb(slot_and_perm, "ffn_moe_slots_perm", il);
+        selected_experts_mm = ggml_view_2d(
+            ctx0, slot_and_perm, n_expert_used, n_tokens, slot_and_perm->nb[1], 0);
+        ggml_tensor * perm_idx = ggml_view_2d(
+            ctx0, slot_and_perm, n_expert_used, n_tokens, slot_and_perm->nb[1], slot_and_perm->nb[2]);
+        weights_for_split = ggml_get_rows(ctx0, weights, perm_idx); // [1, n_expert_used, n_tokens]
+        cb(weights_for_split, "ffn_moe_weights_perm", il);
+    } else if (moe_slots && moe_slots->uses_layer(il)) {
         selected_experts_mm = moe_slots->build_slot_ids_tensor(ctx0, selected_experts, il);
         cb(selected_experts_mm, "ffn_moe_slots", il);
     }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
-    // ── A2：把 MoE 拆成两段，让「已驻留专家」的计算盖住「缺失专家」的读取 ──
-    //
-    // 结构（Metal 按 split 提交，所以这个顺序天然产生重叠）：
-    //   MTL0: [位置 0..split_at) 的 gate/up → swiglu → down    ← 提交后立刻开算
-    //   CPU : phase B 节点 —— 读那些被延后的缺失专家              ← 与上面的 GPU 重叠
-    //   MTL0: [位置 split_at..8) 同样的链
-    //   MTL0: concat 回原顺序 → 加权 → 求和
-    //
-    // 只拆 ids、不拆 weights：weights 是 [1, n_expert_used, n_tokens]，expert 维
-    // 与 token 维的步长交错，切出来是非连续视图（ggml 会断言）。concat 回原顺序后
-    // 再整体加权，求和顺序与不拆完全一致 —— 输出可逐字节校验。
-    //
-    // 只在「没有 bias / 没有 per-expert scale / 没有合并 gate_up」时启用，
-    // 其它情况回退到原路径。
-    // 只在 **decode 阶段**启用，用引擎既有的 `moe_decode_phase`（图缓存 key 的一部分）
-    // 而不是自己判断 n_tokens —— prefill 与 decode 本来就不必走同一套逻辑：
-    //   - prefill 是带宽受限（93% 时间在读），重叠延迟没有意义，反而多一次 matmul
-    //   - prefill 走 mul_mm_id，它的 map0 kernel 只对特定 ne20 预编译
-    //     （实测 ne20=7/5 编译失败），decode 走 mul_mv_id 没这个限制
-    if (moe_decode_phase &&
-        moe_slots && moe_slots->uses_layer(il) && moe_slots->matmul_split() > 0 &&
-        !weight_before_ffn && !gate_up_exps && gate_exps && up_exps && down_exps &&
-        !up_exps_b && !gate_exps_b && !down_exps_b &&
-        !up_exps_s && !gate_exps_s && !down_exps_s &&
-        (int) n_expert_used > moe_slots->matmul_split()) {
+    // ── Wave-A / Wave-B 零回读同步置换 + 双水位门控拆波执行 ───────────────
+    // 1. CPU 侧 MoeSlotCore 将全部已就绪专家稳定重排至前段 [0..split_at)（Wave-A），
+    //    在途/缺失专家推入尾段 [split_at..k)（Wave-B），并在双平面张量中一并返回 perm_idx；
+    // 2. GPU 侧通过 ggml_get_rows(weights, perm_idx) 零回读同步置换门控权重；
+    // 3. Wave-A 仅等待水位 2*seq+1 即刻上卡执行，与后台并发读取的 Wave-B SSD I/O 重叠；
+    // 4. Wave-A 算完后经 build_deferred_trigger 等待水位 2*seq+2 放行 Wave-B。
+    if (use_wave_ab_split) {
         const int split_at = (int) n_expert_used - moe_slots->matmul_split();
         auto slice_ids = [&](ggml_tensor * t, int lo, int hi) {
             return ggml_view_2d(ctx0, t, hi - lo, n_tokens, t->nb[1], (size_t) lo * t->nb[0]);
         };
+        auto build_wave_branch = [&](ggml_tensor * ids_w) -> ggml_tensor * {
+            if (gate_up_exps) {
+                ggml_tensor * gu = build_lora_mm_id(gate_up_exps, cur, ids_w);
+                const int64_t n_ff_w = gu->ne[0] / 2;
+                ggml_tensor * g_w = ggml_view_3d(ctx0, gu, n_ff_w, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+                ggml_tensor * u_w = ggml_view_3d(ctx0, gu, n_ff_w, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], n_ff_w * gu->nb[0]);
+                return build_lora_mm_id(down_exps, ggml_swiglu_split(ctx0, g_w, u_w), ids_w);
+            }
+            ggml_tensor * u_w = build_lora_mm_id(up_exps,   cur, ids_w);
+            ggml_tensor * g_w = build_lora_mm_id(gate_exps, cur, ids_w);
+            return build_lora_mm_id(down_exps, ggml_swiglu_split(ctx0, g_w, u_w), ids_w);
+        };
 
         ggml_tensor * ids_a = slice_ids(selected_experts_mm, 0, split_at);
-        ggml_tensor * u_a = build_lora_mm_id(up_exps,   cur, ids_a);
-        ggml_tensor * g_a = build_lora_mm_id(gate_exps, cur, ids_a);
-        ggml_tensor * d_a = build_lora_mm_id(down_exps, ggml_swiglu_split(ctx0, g_a, u_a), ids_a);
+        ggml_tensor * d_a   = build_wave_branch(ids_a);
         cb(d_a, "ffn_moe_split_a", il);
         ggml_build_forward_expand(gf, d_a);
 
@@ -1683,13 +1695,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(ids_full_b, "ffn_moe_deferred_read", il);
 
         ggml_tensor * ids_b = slice_ids(ids_full_b, split_at, (int) n_expert_used);
-        ggml_tensor * u_b = build_lora_mm_id(up_exps,   cur, ids_b);
-        ggml_tensor * g_b = build_lora_mm_id(gate_exps, cur, ids_b);
-        ggml_tensor * d_b = build_lora_mm_id(down_exps, ggml_swiglu_split(ctx0, g_b, u_b), ids_b);
+        ggml_tensor * d_b   = build_wave_branch(ids_b);
         cb(d_b, "ffn_moe_split_b", il);
 
-        ggml_tensor * cat = ggml_concat(ctx0, d_a, d_b, 1);   // [n_embd, n_expert_used, n_tokens]
-        ggml_tensor * wsum = ggml_mul(ctx0, cat, weights);
+        ggml_tensor * cat  = ggml_concat(ctx0, d_a, d_b, 1);   // [n_embd, n_expert_used, n_tokens]
+        ggml_tensor * wsum = ggml_mul(ctx0, cat, weights_for_split);
         cb(wsum, "ffn_moe_weighted", il);
         ggml_build_forward_expand(gf, wsum);
 
