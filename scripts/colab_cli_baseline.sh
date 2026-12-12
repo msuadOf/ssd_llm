@@ -217,7 +217,7 @@ subprocess.run([
 subprocess.run([
     "cmake", "--build", str(cuda_build),
     "--target", "llama-quantize", "llama-completion", "llama-cli", "llama-bench", "llama-perplexity",
-    "-j", str(os.cpu_count() or 4),
+    "-j", str(min(6, os.cpu_count() or 4)),
 ], check=True)
 
 # 2.5 在真实 CUDA 硬件上首先执行 WP1+WP2 合成双架构 (olmoe + qwen35moe) 全链路零缺页与逐字节一致性回归断言
