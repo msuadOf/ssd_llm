@@ -573,7 +573,7 @@ if [[ "${POC_MODE}" == "bench_and_join" ]]; then
             cloud_pull_file_if_exists "checkpoints/${POC_SYNC_TAG}/stage_a_metrics.json" "${WORK_DIR}/stage_a/stage_a_metrics.json" || true
             cloud_pull_file_if_exists "checkpoints/${POC_SYNC_TAG}/stage_b_metrics.json" "${WORK_DIR}/stage_b/stage_b_metrics.json" || true
             python3 "${REPO_ROOT}/tools/moe/convert_les_gguf.py" attach \
-                --model "${BASE_LES}" --la "${LA_GGUF}" --out "${COMMIT_LES}" --span "${COMMIT_SPAN}" --align 16384
+                --packed "${BASE_LES}" --predictor "${LA_GGUF}" --out "${COMMIT_LES}" --span "${COMMIT_SPAN}" --align 16384 --replace-predictor --force
             JOINED_OK=1
             break
         fi
@@ -589,14 +589,14 @@ elif [[ "${POC_MODE}" == "eval_only" ]]; then
             cloud_pull_file_if_exists "checkpoints/${POC_SYNC_TAG}/la_commit${COMMIT_SPAN}.gguf" "${LA_GGUF}"
         fi
         python3 "${REPO_ROOT}/tools/moe/convert_les_gguf.py" attach \
-            --model "${BASE_LES}" --la "${LA_GGUF}" --out "${COMMIT_LES}" --span "${COMMIT_SPAN}" --align 16384
+            --packed "${BASE_LES}" --predictor "${LA_GGUF}" --out "${COMMIT_LES}" --span "${COMMIT_SPAN}" --align 16384 --replace-predictor --force
     fi
 else
     if [[ "${FORCE_RETRAIN}" != "1" ]] && [[ -f "${LA_GGUF}" || $(cloud_pull_file_if_exists "checkpoints/${POC_SYNC_TAG}/la_commit${COMMIT_SPAN}.gguf" "${LA_GGUF}" && echo 1 || echo 0) == "1" ]]; then
         cloud_pull_file_if_exists "checkpoints/${POC_SYNC_TAG}/stage_a_metrics.json" "${WORK_DIR}/stage_a/stage_a_metrics.json" || true
         cloud_pull_file_if_exists "checkpoints/${POC_SYNC_TAG}/stage_b_metrics.json" "${WORK_DIR}/stage_b/stage_b_metrics.json" || true
         python3 "${REPO_ROOT}/tools/moe/convert_les_gguf.py" attach \
-            --model "${BASE_LES}" --la "${LA_GGUF}" --out "${COMMIT_LES}" --span "${COMMIT_SPAN}" --align 16384
+            --packed "${BASE_LES}" --predictor "${LA_GGUF}" --out "${COMMIT_LES}" --span "${COMMIT_SPAN}" --align 16384 --replace-predictor --force
     else
         download_hf_snapshot
         cloud_pull_file_if_exists "checkpoints/${POC_SYNC_TAG}/stage_a.pt" "${WORK_DIR}/stage_a/stage_a.pt" || true

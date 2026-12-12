@@ -484,6 +484,9 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         if (il == n_transformer_layers - 1 && inp_out_ids && cparams.embeddings_pre_norm_masked) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+            if (committed_logits[(size_t) il]) {
+                committed_logits[(size_t) il] = ggml_get_rows(ctx0, committed_logits[(size_t) il], inp_out_ids);
+            }
         }
 
         // Residual connection
