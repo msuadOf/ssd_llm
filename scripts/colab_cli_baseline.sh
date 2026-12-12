@@ -140,7 +140,10 @@ if [[ -z "${REUSE_SESSION}" ]]; then
     ACTIVE_EPHEMERAL=1
     if [[ -t 0 && "${MOUNT_DRIVE:-1}" == "1" ]]; then
         echo "检测到交互式终端，正在挂载 Google Drive (/content/drive) 以复用/归档云盘模型与结果 ..."
-        "${COLAB_BIN}" drivemount -s "${BENCH_SESSION}" /content/drive || echo "警告：云盘未挂载，本次将回退使用实例本地磁盘。"
+        if ! "${COLAB_BIN}" drivemount -s "${BENCH_SESSION}" /content/drive; then
+            echo "错误：交互式 Google Drive 挂载失败，按固定工作流规范立即停止（拒绝回退临时盘盲跑）！" >&2
+            exit 1
+        fi
     fi
 else
     echo "复用已有 Colab 会话: ${BENCH_SESSION} (结束后 stop=${SHOULD_STOP})"
@@ -204,21 +207,41 @@ subprocess.run(["git", "-C", str(REPO_DIR), "checkout", "--force", GIT_SHA], env
 verified_sha = subprocess.check_output(["git", "-C", str(REPO_DIR), "rev-parse", "--short", "HEAD"], text=True).strip()
 print(f"[Remote 1/4] 已检出精确代码提交: {verified_sha}", flush=True)
 
-# 2. 编译 GGML_CUDA
+# 1.5 严格环境与云盘持久化门禁（未挂载且 rclone 不可写则重试 3 次后立即中止！）
+subprocess.run([
+    sys.executable, str(REPO_DIR / "scripts" / "colab_preflight.py"),
+    "--require-gpu", "--drive-root", str(DRIVE_ROOT), "--rclone-remote", "gdrive:ssd_llm",
+], check=True)
+
+# 2. 准备 GGML_CUDA 二进制（优先从云盘 bin_cache 5 秒恢复，未命中仅编译一次并写回云盘）
 cuda_build = REPO_DIR / "build-cuda"
-print("[Remote 2/4] 编译 GGML_CUDA (llama-quantize / llama-cli / llama-bench / llama-perplexity) ...", flush=True)
-subprocess.run([
-    "cmake", "-B", str(cuda_build), "-S", str(REPO_DIR),
-    "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=native",
-    "-DCMAKE_BUILD_TYPE=Release",
-    "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
-    "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_BUILD_UI=OFF",
-], check=True)
-subprocess.run([
-    "cmake", "--build", str(cuda_build),
-    "--target", "llama-quantize", "llama-completion", "llama-cli", "llama-bench", "llama-perplexity",
-    "-j", str(min(6, os.cpu_count() or 4)),
-], check=True)
+bin_targets = ["llama-quantize", "llama-completion", "llama-cli", "llama-bench", "llama-perplexity"]
+cache_hit = subprocess.run([
+    sys.executable, str(REPO_DIR / "scripts" / "colab_bin_cache.py"), "restore",
+    "--repo-dir", str(REPO_DIR), "--build-dir", str(cuda_build),
+    "--drive-root", str(DRIVE_ROOT), "--rclone-remote", "gdrive:ssd_llm",
+    "--targets", *bin_targets,
+], check=False).returncode == 0
+if not cache_hit:
+    print("[Remote 2/4] 云盘未命中同提交二进制缓存，开始编译 GGML_CUDA (-j <= 6) ...", flush=True)
+    subprocess.run([
+        "cmake", "-B", str(cuda_build), "-S", str(REPO_DIR),
+        "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=native",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
+        "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_BUILD_UI=OFF",
+    ], check=True)
+    subprocess.run([
+        "cmake", "--build", str(cuda_build),
+        "--target", *bin_targets,
+        "-j", str(min(6, os.cpu_count() or 4)),
+    ], check=True)
+    subprocess.run([
+        sys.executable, str(REPO_DIR / "scripts" / "colab_bin_cache.py"), "save",
+        "--repo-dir", str(REPO_DIR), "--build-dir", str(cuda_build),
+        "--drive-root", str(DRIVE_ROOT), "--rclone-remote", "gdrive:ssd_llm",
+        "--targets", *bin_targets,
+    ], check=True)
 
 # 2.5 在真实 CUDA 硬件上首先执行 WP1+WP2 合成双架构 (olmoe + qwen35moe) 全链路零缺页与逐字节一致性回归断言
 print("[Remote 2.5/4] 执行 CUDA 硬件端到端回归测试 (bench/verify_moe_pipeline.py) ...", flush=True)
@@ -341,13 +364,19 @@ subprocess.run([
     "--md", str(OUT_DIR / "summary.md"),
 ], check=True)
 
-# 若已挂载 Google Drive，直接将整套实验结果归档至 MyDrive/ssd_llm/results/
+# 强制将整套实验结果持久化归档至 Google Drive 挂载目录或 rclone gdrive:ssd_llm/results/
+res_tag = f"colab_{gpu_slug}_{STAMP}_{verified_sha}"
 if DRIVE_ROOT.parent.exists() and os.access(DRIVE_ROOT.parent, os.W_OK):
-    drive_res = DRIVE_ROOT / "results" / f"colab_{gpu_slug}_{STAMP}_{verified_sha}"
+    drive_res = DRIVE_ROOT / "results" / res_tag
     drive_res.mkdir(parents=True, exist_ok=True)
     for f in sorted(OUT_DIR.iterdir()):
         shutil.copy2(f, drive_res / f.name)
-    print(f"[Remote] 实验结果已自动归档至 Google Drive: {drive_res}", flush=True)
+    print(f"[Remote] 实验结果已强制归档至挂载云盘: {drive_res}", flush=True)
+elif shutil.which("rclone") is not None:
+    subprocess.run(["rclone", "copy", "-P", str(OUT_DIR), f"gdrive:ssd_llm/results/{res_tag}/"], check=True)
+    print(f"[Remote] 实验结果已通过 rclone 强制归档至 gdrive:ssd_llm/results/{res_tag}/", flush=True)
+else:
+    raise RuntimeError("云盘通道缺失，无法完成结果归档！")
 
 with tarfile.open("/content/bench_results.tar.gz", "w:gz") as tf:
     for f in sorted(OUT_DIR.iterdir()):
