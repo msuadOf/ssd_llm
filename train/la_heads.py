@@ -424,19 +424,24 @@ class StageAParallelCapture:
                 self.pre_moe_hidden[layer_id] = t.detach()
 
             def _gate_hook(_mod: nn.Module, inp: Any, out: Any, layer_id: int = il) -> None:
-                # 兼容两种 HuggingFace MoE Gate 实现：
-                # 1) nn.Linear: 直接输出 router_logits [N, E]（如 Olmoe, Qwen2Moe, Qwen3Moe 的 gate Linear）
-                # 2) TopKRouter 类: 返回 (router_logits, scores, indices) 或 (scores, indices)
-                if isinstance(out, torch.Tensor) and out.shape[-1] == self._n_exp(layer_id):
-                    self.native_router_logits[layer_id] = out.detach()
+                # 优先直接用输入特征与原生 gate 线性权重计算未归一化的 raw router_logits [N, E]，
+                # 避免 transformers 5.x TopKRouter (如 OlmoeTopKRouter) 在返回值中已做完 softmax 导致二次 softmax。
+                w = getattr(_mod, "weight", None)
+                b = getattr(_mod, "bias", None)
+                if w is None and hasattr(_mod, "wg"):
+                    w = getattr(_mod.wg, "weight", None)
+                    b = getattr(_mod.wg, "bias", None)
+                if w is not None and len(inp) > 0 and isinstance(inp[0], torch.Tensor):
+                    x_in = inp[0].detach()
+                    self.native_router_logits[layer_id] = F.linear(
+                        x_in.reshape(-1, int(w.shape[1])).float(),
+                        w.detach().float(),
+                        b.detach().float() if b is not None else None,
+                    )
+                elif isinstance(out, torch.Tensor) and out.shape[-1] == self._n_exp(layer_id):
+                    self.native_router_logits[layer_id] = out.detach().float()
                 elif isinstance(out, tuple) and len(out) > 0 and isinstance(out[0], torch.Tensor) and out[0].shape[-1] == self._n_exp(layer_id):
-                    self.native_router_logits[layer_id] = out[0].detach()
-                else:
-                    x_in = inp[0]
-                    w = getattr(_mod, "weight", None)
-                    b = getattr(_mod, "bias", None)
-                    if w is not None:
-                        self.native_router_logits[layer_id] = F.linear(x_in.float(), w.float(), b.float() if b is not None else None).detach()
+                    self.native_router_logits[layer_id] = out[0].detach().float()
 
             self._hooks.append(h.pre_moe_norm.register_forward_hook(_norm_hook))
             self._hooks.append(h.router_gate.register_forward_hook(_gate_hook))
@@ -446,6 +451,8 @@ class StageAParallelCapture:
         for h in self.handles:
             if h.layer_idx == layer_id:
                 w = getattr(h.router_gate, "weight", None)
+                if w is None and hasattr(h.router_gate, "wg"):
+                    w = getattr(h.router_gate.wg, "weight", None)
                 return int(w.shape[0]) if w is not None else -1
         return -1
 
@@ -460,6 +467,24 @@ class StageAParallelCapture:
         self.clear()
 
 
+def _classify_router_probe_item(item: torch.Tensor, top_k: int, n_exp: int) -> Tuple[str, torch.dtype, int]:
+    if item.dtype in (torch.int16, torch.int32, torch.int64):
+        return ("topk_idx", item.dtype, item.ndim)
+    if item.shape[-1] == top_k and top_k != n_exp:
+        return ("topk_weights", item.dtype, item.ndim)
+    if item.shape[-1] == n_exp:
+        p_f = item.detach().float()
+        nz = int((p_f != 0).sum().item())
+        s = float(p_f.sum().item())
+        nonneg = bool((p_f >= 0).all().item())
+        if nz == top_k and top_k < n_exp:
+            return ("sparse_full_weights", item.dtype, item.ndim)
+        if nonneg and abs(s - 1.0) < 1e-3:
+            return ("full_probs", item.dtype, item.ndim)
+        return ("full_logits", item.dtype, item.ndim)
+    return ("full_logits", item.dtype, item.ndim)
+
+
 @contextlib.contextmanager
 def committed_routing_context(
     handles: List[MoELayerHandles],
@@ -467,16 +492,13 @@ def committed_routing_context(
     capture_stage_a_reg: bool = True,
 ):
     """Stage B 跨 S 层承诺路由（Commit-S）端到端前向注入上下文：
-    - 在第 `l - S` 层 `pre_moe_norm` 输出处（施加 `detach()` 阻断向冻结主干早期层传播无谓梯度，
-      仅对 `bank.heads[str(l)]` 参数求导，与推理期 `sg(x_{l-S})` 严格一致），
-      计算目标层 `l` 的承诺前瞻 logits `z_hat[l]`；
-    - 在第 `l` 层 `router_gate` 处直接注入 `z_hat[l]` 替代原生路由器输出（若 `router_gate` 为自定义
-      TopKRouter 类则按完全一致的 Softmax + Top-k 归一化产出可微门控权重 `routing_weights`），
-      使冻结专家真实乘以前瞻头门控权重做前向，从而让端到端输出 KL 梯度直接反传至前瞻头权重！
+    同时无缝兼容 transformers 4.x (`nn.Linear` gate) 与 transformers 5.x (`OlmoeTopKRouter` /
+    `Qwen3MoeTopKRouter` 等返回 `(probs_or_logits, topk_scores, topk_indices)` 的自定义路由模块)。
     """
     span = bank.cfg.commit_span
     committed_logits: Dict[int, torch.Tensor] = {}
     native_logits_for_reg: Dict[int, torch.Tensor] = {}
+    router_specs: Dict[int, Any] = {}
     hooks: List[torch.utils.hooks.RemovableHandle] = []
     saved_forwards: List[Tuple[nn.Module, Callable[..., Any]]] = []
 
@@ -489,7 +511,6 @@ def committed_routing_context(
             if bank.has_target(tgt) and tgt in handle_by_idx:
                 def _src_norm_hook(_mod: nn.Module, _inp: Any, out: Any, target_il: int = tgt) -> None:
                     t = out[0] if isinstance(out, tuple) else out
-                    # stop-gradient on frozen backbone feature x_{l-S}^{pre-MoE}
                     committed_logits[target_il] = bank.forward_layer(target_il, t.detach())
 
                 hooks.append(h.pre_moe_norm.register_forward_hook(_src_norm_hook))
@@ -512,42 +533,69 @@ def committed_routing_context(
                         with torch.no_grad():
                             w = getattr(g_mod, "weight", None)
                             b = getattr(g_mod, "bias", None)
+                            if w is None and hasattr(g_mod, "wg"):
+                                w = getattr(g_mod.wg, "weight", None)
+                                b = getattr(g_mod.wg, "bias", None)
                             if w is not None:
                                 native_logits_for_reg[layer_id] = F.linear(
-                                    hidden_states.detach().float(),
-                                    w.float(),
-                                    b.float() if b is not None else None,
-                                ).reshape(-1, w.shape[0])
+                                    hidden_states.detach().reshape(-1, int(w.shape[1])).float(),
+                                    w.detach().float(),
+                                    b.detach().float() if b is not None else None,
+                                )
 
-                    # 判断原生 gate 是直接返回 [N, E] logits 的 nn.Linear，还是返回 tuple 的自定义 Router
                     if isinstance(g_mod, nn.Linear):
                         flat_z = z_la.reshape(hidden_states.shape[:-1] + (z_la.shape[-1],))
                         return flat_z.to(hidden_states.dtype)
 
-                    # 自定义 TopKRouter（如 Qwen3.5-MoE TopKRouter: 返回 router_logits 或 (router_logits, scores, indices)）
-                    probe = None
-                    with torch.no_grad():
-                        probe = orig_fn(hidden_states[:1] if hidden_states.ndim == 2 else hidden_states[:1, :1], *args, **kwargs)
-
-                    z_2d = z_la.reshape(-1, z_la.shape[-1])
-                    if isinstance(probe, torch.Tensor):
-                        return z_2d.reshape(hidden_states.shape[:-1] + (z_la.shape[-1],)).to(probe.dtype)
-
+                    n_exp = int(z_la.shape[-1])
                     k = int(getattr(g_mod, "top_k", bank.cfg.n_expert_used))
                     norm_prob = bool(getattr(g_mod, "norm_topk_prob", bank.cfg.norm_topk_prob))
-                    probs = F.softmax(z_2d.float(), dim=-1)
+
+                    spec = router_specs.get(layer_id)
+                    if spec is None:
+                        with torch.no_grad():
+                            sample = hidden_states[:1] if hidden_states.ndim == 2 else hidden_states[:1, :1]
+                            probe = orig_fn(sample, *args, **kwargs)
+                            if isinstance(probe, torch.Tensor):
+                                spec = ("tensor", _classify_router_probe_item(probe.reshape(-1, probe.shape[-1])[:1], k, n_exp))
+                            elif isinstance(probe, tuple):
+                                spec = (
+                                    "tuple",
+                                    tuple(
+                                        _classify_router_probe_item(p.reshape(-1, p.shape[-1])[:1], k, n_exp)
+                                        for p in probe
+                                    ),
+                                )
+                            else:
+                                spec = ("fallback", None)
+                            router_specs[layer_id] = spec
+
+                    z_2d = z_la.reshape(-1, n_exp).float()
+                    probs = F.softmax(z_2d, dim=-1)
                     topk_weights, topk_idx = torch.topk(probs, k=k, dim=-1)
                     if norm_prob:
                         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-                    topk_weights = topk_weights.to(hidden_states.dtype)
 
-                    if isinstance(probe, tuple) and len(probe) == 3:
-                        # 判断顺序：(router_logits, routing_weights, selected_experts) vs (routing_weights, selected_experts, router_logits)
-                        if probe[0].shape[-1] == z_la.shape[-1]:
-                            return z_2d.to(probe[0].dtype), topk_weights.to(probe[1].dtype), topk_idx.to(probe[2].dtype)
-                        return topk_weights.to(probe[0].dtype), topk_idx.to(probe[1].dtype), z_2d.to(probe[2].dtype)
-                    if isinstance(probe, tuple) and len(probe) == 2:
-                        return topk_weights.to(probe[0].dtype), topk_idx.to(probe[1].dtype)
+                    def _build_item(item_spec: Tuple[str, torch.dtype, int]) -> torch.Tensor:
+                        kind, dt, nd = item_spec
+                        if kind == "topk_idx":
+                            t_out = topk_idx.to(dt)
+                        elif kind == "topk_weights":
+                            t_out = topk_weights.to(dt)
+                        elif kind == "sparse_full_weights":
+                            t_out = torch.zeros_like(probs).scatter_(1, topk_idx, topk_weights).to(dt)
+                        elif kind == "full_probs":
+                            t_out = probs.to(dt)
+                        else:
+                            t_out = z_2d.to(dt)
+                        if nd == 3 and hidden_states.ndim == 3:
+                            t_out = t_out.reshape(hidden_states.shape[0], hidden_states.shape[1], t_out.shape[-1])
+                        return t_out
+
+                    if spec[0] == "tensor":
+                        return _build_item(spec[1])
+                    if spec[0] == "tuple":
+                        return tuple(_build_item(s_i) for s_i in spec[1])
                     return z_2d.to(hidden_states.dtype)
 
                 return _patched_fwd
