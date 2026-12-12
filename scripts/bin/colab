@@ -1,4 +1,14 @@
 #!/usr/bin/env bash
-exec env HOME="/Users/asuad/.gemini/users/user1" \
-    PYTHON_KEYRING_BACKEND="keyrings.alt.file.PlaintextKeyring" \
-    /Users/asuad/.gemini/users/user1/.local/bin/colab "$@"
+SANDBOX_KR="/Users/asuad/.gemini/users/user1/.local/share/python_keyring/keyring_pass.cfg"
+if [[ -f "${SANDBOX_KR}" ]] && grep -q "google-colab-cli" "${SANDBOX_KR}" 2>/dev/null; then
+    exec env HOME="/Users/asuad/.gemini/users/user1" \
+        PYTHON_KEYRING_BACKEND="keyrings.alt.file.PlaintextKeyring" \
+        /Users/asuad/.gemini/users/user1/.local/bin/colab "$@"
+fi
+if command -v colab >/dev/null 2>&1; then
+    REAL_COLAB="$(which -a colab | grep -v '/scripts/bin/colab' | head -n 1 || true)"
+    if [[ -n "${REAL_COLAB}" ]]; then
+        exec "${REAL_COLAB}" "$@"
+    fi
+fi
+exec /Users/asuad/.gemini/users/user1/.local/bin/colab "$@"
