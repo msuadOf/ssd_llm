@@ -1,31 +1,39 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Google Colab / Linux NVIDIA GPU (T4 / L4 / 4090 / A100 / G4 / H100)
-# 一键 CUDA 编译与 SSD 流式专家推理基准测试脚本
+# 基于 GitHub 代码仓库 + Google Drive (MyDrive/ssd_llm/) 的一键编译与 SSD 流式评测脚本
 #
 # 用法示例：
-#   bash scripts/colab_bench.sh /content/Qwen3.6-35B-A3B-Q4_K_M.les.gguf
-#   STAGE_TO_LOCAL=1 bash scripts/colab_bench.sh /content/drive/MyDrive/models/model.les.gguf
+#   # 默认自动从 /content/drive/MyDrive/ssd_llm/models/ 暂存模型至本地 /content SSD 并归档结果回云盘：
+#   bash scripts/colab_bench.sh
+#   # 指定特定模型文件名或显式本地路径：
+#   bash scripts/colab_bench.sh /content/drive/MyDrive/ssd_llm/models/Qwen3.6-35B-A3B-q4k.les.gguf
 # ==============================================================================
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build-cuda}"
+DRIVE_ROOT="${SSD_LLM_DRIVE_DIR:-/content/drive/MyDrive/ssd_llm}"
+LES_FILENAME="${LES_FILENAME:-Qwen3.6-35B-A3B-q4k.les.gguf}"
 MODEL_INPUT="${1:-}"
 PROMPT="${PROMPT:-Explain how asynchronous NVMe SSD expert streaming hides PCIe and flash read latency during sparse Mixture-of-Experts LLM decoding.}"
 N_PREDICT="${N_PREDICT:-128}"
 IO_THREADS="${LLAMA_MOE_IO_THREADS:-4}"
+GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+STAMP="$(date +%Y%m%d_%H%M%S)"
 
-echo "=== [1/4] 检查 NVIDIA GPU、主机内存与本地磁盘环境 ==="
+echo "=== [1/5] 检查 NVIDIA GPU、Git 提交版本与磁盘环境 ==="
+echo "源码仓库: ${REPO_ROOT} (commit=${GIT_SHA})"
 if ! command -v nvidia-smi >/dev/null 2>&1; then
     echo "错误：未检测到 nvidia-smi，请在 Colab 中切换至 GPU 运行时（T4 / L4 / A100 / G4 / H100）。" >&2
     exit 1
 fi
 nvidia-smi --query-gpu=index,name,compute_cap,memory.total,pcie.link.gen.current,pcie.link.width.current --format=csv
+GPU_SHORT="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 | tr ' /' '__')"
 free -h || true
 df -h /content "${REPO_ROOT}" 2>/dev/null || df -h "${REPO_ROOT}"
 
-echo "=== [2/4] 编译 GGML_CUDA 推理目标 (llama-cli / llama-bench / llama-perplexity) ==="
+echo "=== [2/5] 编译 GGML_CUDA 推理与量化目标 ==="
 cmake -B "${BUILD_DIR}" -S "${REPO_ROOT}" \
     -DGGML_CUDA=ON \
     -DCMAKE_CUDA_ARCHITECTURES=native \
@@ -35,38 +43,43 @@ cmake -B "${BUILD_DIR}" -S "${REPO_ROOT}" \
     -DLLAMA_BUILD_SERVER=ON \
     -DLLAMA_BUILD_UI=OFF
 
-cmake --build "${BUILD_DIR}" --target llama-cli llama-bench llama-perplexity -j "$(nproc)"
+cmake --build "${BUILD_DIR}" --target llama-quantize llama-cli llama-bench llama-perplexity -j "$(nproc)"
 
+echo "=== [3/5] 准备 .les.gguf 模型（优先从 Google Drive 缓存暂存至本地高速 SSD） ==="
 if [[ -z "${MODEL_INPUT}" ]]; then
-    echo "编译完成：${BUILD_DIR}/bin/llama-cli"
-    echo "提示：传入 .les.gguf 模型路径即可继续运行 O_DIRECT + CUDA 流式基准测试。"
-    exit 0
-fi
-
-MODEL_PATH="${MODEL_INPUT}"
-# 防坑保护：绝不能直接在 Colab 的 /content/drive (Google Drive FUSE 网络挂载) 上跑 SSD 流式测试！
-if [[ "${MODEL_PATH}" == /content/drive/* ]]; then
-    LOCAL_MODEL="/content/$(basename "${MODEL_PATH}")"
-    if [[ "${STAGE_TO_LOCAL:-1}" == "1" ]]; then
-        if [[ ! -f "${LOCAL_MODEL}" ]]; then
-            echo "=== [3/4] 检测到模型位于 Google Drive FUSE 挂载，正在拷贝至本地 ext4 SSD (${LOCAL_MODEL}) ==="
-            cp -v "${MODEL_PATH}" "${LOCAL_MODEL}"
-        fi
-        MODEL_PATH="${LOCAL_MODEL}"
-    else
-        echo "警告：直接从 /content/drive 读取会触发网络 FUSE 限流且不支持 O_DIRECT！" >&2
+    LOCAL_MODEL="/content/${LES_FILENAME}"
+    python3 "${REPO_ROOT}/scripts/prepare_les_model.py" \
+        --repo-dir "${REPO_ROOT}" \
+        --build-dir "${BUILD_DIR}" \
+        --local-path "${LOCAL_MODEL}" \
+        --drive-root "${DRIVE_ROOT}"
+    MODEL_PATH="${LOCAL_MODEL}"
+elif [[ "${MODEL_INPUT}" == /content/drive/* ]]; then
+    # 防坑保护：绝不能直接在 Google Drive FUSE 网络挂载盘上跑 --direct-io / O_DIRECT！
+    LOCAL_MODEL="/content/$(basename "${MODEL_INPUT}")"
+    if [[ ! -f "${LOCAL_MODEL}" ]]; then
+        echo "检测到云盘模型路径，正在拷贝至本地 ext4 SSD (${LOCAL_MODEL}) ..."
+        python3 -c "from pathlib import Path; import sys; sys.path.insert(0, '${REPO_ROOT}/scripts'); from prepare_les_model import copy_with_progress; copy_with_progress(Path('${MODEL_INPUT}'), Path('${LOCAL_MODEL}'))"
     fi
+    MODEL_PATH="${LOCAL_MODEL}"
+else
+    MODEL_PATH="${MODEL_INPUT}"
 fi
 
-echo "=== [4/4] 运行诚实 Direct I/O (O_DIRECT) + CUDA 受限显存槽位对比 ==="
+OUT_DIR="/content/bench_out_${STAMP}_${GIT_SHA}"
+mkdir -p "${OUT_DIR}"
+
+echo "=== [4/5] 运行诚实 Direct I/O (O_DIRECT) + CUDA 受限显存槽位矩阵 ==="
 echo "模型文件: ${MODEL_PATH}"
-echo "强制开启: LLAMA_MOE_F_NOCACHE=1 --direct-io (绕过 Linux 51~177 GB 主机 Page Cache)"
+echo "输出目录: ${OUT_DIR}"
+echo "强制开启: LLAMA_MOE_F_NOCACHE=1 --direct-io"
 
 run_slot_case() {
     local label="$1"
     local bank="$2"
     local win="$3"
     local lookahead="$4"
+    local sweep_path="${5:-}"
 
     local pf_on="1"
     if [[ "${lookahead}" -le 0 ]]; then
@@ -75,11 +88,13 @@ run_slot_case() {
 
     echo ""
     echo ">>> 测试配置 [${label}] bank=${bank} decode_window=${win} lookahead_prefetch=${pf_on} depth=${lookahead}"
+    local log_file="${OUT_DIR}/${label}.log"
     LLAMA_MOE_F_NOCACHE=1 \
     LLAMA_MOE_IO_THREADS="${IO_THREADS}" \
     LLAMA_MOE_DECODE_WINDOW="${win}" \
     LLAMA_MOE_LOOKAHEAD_PREFETCH="${pf_on}" \
     LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH="${lookahead}" \
+    LLAMA_MOE_SWEEP="${sweep_path}" \
     "${BUILD_DIR}/bin/llama-cli" \
         -m "${MODEL_PATH}" \
         -ngl 999 \
@@ -88,18 +103,20 @@ run_slot_case() {
         -p "${PROMPT}" \
         -n "${N_PREDICT}" \
         --temp 0 \
-        -no-cnv
+        -no-cnv 2>&1 | tee "${log_file}"
+    echo "[bench_meta] GPU=${GPU_SHORT} GIT_COMMIT=${GIT_SHA}" >> "${log_file}"
 }
 
-# 模拟边缘侧受限专家槽位预算（以 Qwen3.6-35B-A3B Q4_K_M 单专家 ~1.78 MiB × 40 层计：
-#   win=16 -> ~1.14 GiB 专家窗口；win=24 -> ~1.71 GiB；win=32 -> ~2.28 GiB）
-run_slot_case "B1-Reactive-Window16" 128 16 0
-run_slot_case "B2-Lookahead-Window16" 128 16 8
-run_slot_case "B2-Lookahead-Window24" 128 24 8
+run_slot_case "01_B1_win16_la0" 128 16 0
+run_slot_case "02_B1_win24_la0" 128 24 0
+run_slot_case "03_B1_win32_la0" 128 32 0
+run_slot_case "04_B2_win16_la8" 128 16 8
+run_slot_case "05_B2_win24_la8" 128 24 8 "${OUT_DIR}/sweep_win24_la8.txt"
+run_slot_case "06_B2_win32_la8" 128 32 8
 
 if [[ "${RUN_G0_ORACLE:-0}" == "1" ]]; then
     echo ""
-    echo ">>> 测试配置 [G0-Full-VRAM-Oracle] (需显卡总显存装得下完整模型，如 A100 40GB/80GB 或 G4 96GB)"
+    echo ">>> 测试配置 [00_G0_full_vram_oracle]"
     "${BUILD_DIR}/bin/llama-cli" \
         -m "${MODEL_PATH}" \
         -ngl 999 \
@@ -107,5 +124,20 @@ if [[ "${RUN_G0_ORACLE:-0}" == "1" ]]; then
         -p "${PROMPT}" \
         -n "${N_PREDICT}" \
         --temp 0 \
-        -no-cnv
+        -no-cnv 2>&1 | tee "${OUT_DIR}/00_G0_full_vram_oracle.log"
+fi
+
+python3 "${REPO_ROOT}/bench/parse_les_logs.py" "${OUT_DIR}" \
+    --sweep "${OUT_DIR}/sweep_win24_la8.txt" \
+    --csv "${OUT_DIR}/summary.csv" \
+    --md "${OUT_DIR}/summary.md"
+
+echo "=== [5/5] 归档评测日志与汇总结果至 Google Drive ==="
+if [[ -d "$(dirname "${DRIVE_ROOT}")" && -w "$(dirname "${DRIVE_ROOT}")" ]]; then
+    DRIVE_RES_DIR="${DRIVE_ROOT}/results/colab_${GPU_SHORT}_${STAMP}_${GIT_SHA}"
+    mkdir -p "${DRIVE_RES_DIR}"
+    cp -v "${OUT_DIR}"/* "${DRIVE_RES_DIR}/"
+    echo "已归档至 Google Drive: ${DRIVE_RES_DIR}"
+else
+    echo "未挂载 Google Drive，结果保留在本地: ${OUT_DIR}"
 fi

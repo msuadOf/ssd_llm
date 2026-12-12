@@ -1,29 +1,94 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 基于官方 google-colab-cli (`colab` CLI 0.8.1) 的无交互全自动 Baseline 评测脚本
+# 基于 GitHub 代码同步 + Google Drive (MyDrive/ssd_llm/) 数据存储的 Colab CLI 基准测试脚本
 #
-# 严格遵循 `colab skill` 无头 Agent 规范（不依赖需要人工 TTY 的 colab drivemount）：
-#   1) 自动打包本机 code/ssd_llm 最新源码 (含 CUDA Pinned-H2D 与 Linux O_DIRECT 支持)；
-#   2) 通过 `colab new -s <session> --gpu <L4|A100|T4|G4>` 创建远端 GPU 实例；
-#   3) 利用 Colab 机房千兆内网直接在实例本地 236 GB `/content` (ext4 SSD) 上完成：
-#      - 编译 GGML_CUDA (`llama-quantize` + `llama-cli` + `llama-bench` + `llama-perplexity`)
-#      - 高速拉取 `bartowski/Qwen_Qwen3.6-35B-A3B-GGUF` 的 `Q8_0` + `imatrix`
-#      - 按 `convert_les_gguf.py` 规范显式固定三族路由专家为统一 `q4_k`，重排 `pack --out` 并逐字节 `verify`
-#      - 在 `LLAMA_MOE_F_NOCACHE=1 --direct-io` (Linux `O_DIRECT`) 下跑完 G0 / B1 / B2 / Sweep 矩阵
-#   4) `colab download` 自动拉回全部原始日志与路由轨迹至本机 `bench/results/`，调用
-#      `bench/parse_les_logs.py` 生成汇总表，并在 `trap EXIT` 中强制 `colab stop` 防止空扣 CU！
+# 核心架构（彻底移除旧版 git archive tar.gz 代码包上传）：
+#   1. 源码分发：本机自动校验并 `git push origin`，远端 Colab 实例直接从 GitHub
+#      `git clone` / `git fetch` 并检出本机精确 `GIT_COMMIT_SHA`（每份日志带 commit 指纹）；
+#   2. 模型与结果存储：通过 Google Drive (`MyDrive/ssd_llm/{models,checkpoints,results}`)
+#      持久化复用 19GiB `.les.gguf`（首次构建后永久入云盘，后续实验 ~45s 暂存到本地 `/content` SSD，
+#      省去每次重新下载 38GB Q8_0 并重复量化的开销），测试完成后结果自动双写归档至云盘与本地！
 #
 # 用法：
-#   bash scripts/colab_cli_baseline.sh L4     # 默认推荐：Ada 架构 L4 (1.54 CU/h)
-#   bash scripts/colab_cli_baseline.sh A100   # 同时测 G0 全显存常驻上限 + 受限槽位对比 (5.30 CU/h)
-#   bash scripts/colab_cli_baseline.sh T4     # 15GB 显存墙突破测试 (1.07 CU/h)
+#   # 推荐方式 A（复用已通过 `colab_mount_session.sh` 挂载好 Google Drive 的会话，Agent 可全无头运行）：
+#   bash scripts/colab_cli_baseline.sh L4 --session ssd-l4
+#   bash scripts/colab_cli_baseline.sh L4 --session ssd-l4 --stop-after
+#
+#   # 方式 B（新建单次实例；若在交互终端运行会自动调用 colab drivemount 挂载云盘，跑完自动 stop）：
+#   bash scripts/colab_cli_baseline.sh L4
 # ==============================================================================
 set -euo pipefail
 
-GPU_TARGET="${1:-L4}"
+GPU_TARGET="L4"
+REUSE_SESSION=""
+STOP_AFTER="auto"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        L4|A100|T4|G4|H100|V100)
+            GPU_TARGET="$1"
+            shift
+            ;;
+        --session|-s)
+            REUSE_SESSION="$2"
+            shift 2
+            ;;
+        --stop-after)
+            STOP_AFTER="1"
+            shift
+            ;;
+        --keep-alive)
+            STOP_AFTER="0"
+            shift
+            ;;
+        *)
+            echo "未知参数: $1" >&2
+            echo "用法: bash scripts/colab_cli_baseline.sh [L4|A100|T4|G4] [--session <已挂载会话名>] [--stop-after|--keep-alive]" >&2
+            exit 1
+            ;;
+    esac
+done
+
 LES_FILENAME="${LES_FILENAME:-Qwen3.6-35B-A3B-q4k.les.gguf}"
+DRIVE_ROOT="${SSD_LLM_DRIVE_DIR:-/content/drive/MyDrive/ssd_llm}"
 N_PREDICT="${N_PREDICT:-128}"
 IO_THREADS="${LLAMA_MOE_IO_THREADS:-4}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# 1. 校验 GitHub origin 与当前 Commit（确保远端从 GitHub 拉取的是干净可复现版本）
+RAW_ORIGIN="${GITHUB_REPO_URL:-$(git -C "${REPO_ROOT}" remote get-url origin 2>/dev/null || true)}"
+if [[ -z "${RAW_ORIGIN}" ]]; then
+    echo "错误：尚未配置 GitHub origin 远程仓库！" >&2
+    echo "请先在终端运行一次：" >&2
+    echo "  bash scripts/setup_github_remote.sh          # 创建私有仓库并推送" >&2
+    echo "  bash scripts/setup_github_remote.sh --public # 或创建公开仓库免 Token 拉取" >&2
+    exit 1
+fi
+
+# 将 git@github.com:owner/repo.git 标准化为 https://github.com/owner/repo.git 以便 Colab 远端拉取
+HTTPS_REPO_URL="${RAW_ORIGIN}"
+if [[ "${HTTPS_REPO_URL}" =~ ^git@github\.com:(.+)$ ]]; then
+    HTTPS_REPO_URL="https://github.com/${BASH_REMATCH[1]}"
+fi
+
+GIT_BRANCH="$(git -C "${REPO_ROOT}" rev-parse --abbrev-ref HEAD)"
+GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+GIT_SHORT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short HEAD)"
+
+if [[ "${SKIP_GIT_PUSH:-0}" != "1" ]]; then
+    echo "=== [1/5] 同步本地最新提交 (${GIT_SHORT_SHA}) 至 GitHub origin (${GIT_BRANCH}) ==="
+    git -C "${REPO_ROOT}" push origin "${GIT_BRANCH}"
+else
+    echo "=== [1/5] 跳过 git push (SKIP_GIT_PUSH=1)，远端将检出提交 ${GIT_SHORT_SHA} ==="
+fi
+
+# 若仓库为私有，支持通过环境变量 GITHUB_TOKEN 或本机 gh auth token 注入一次性内存凭据
+GH_TOKEN="${GITHUB_TOKEN:-}"
+if [[ -z "${GH_TOKEN}" ]] && command -v gh >/dev/null 2>&1; then
+    GH_TOKEN="$(gh auth token 2>/dev/null || true)"
+fi
 
 export PYTHON_KEYRING_BACKEND="${PYTHON_KEYRING_BACKEND:-keyrings.alt.file.PlaintextKeyring}"
 if [[ -x "/Users/asuad/.gemini/users/user1/.local/bin/colab" ]]; then
@@ -36,19 +101,28 @@ else
     exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-
 STAMP="$(date +%Y%m%d_%H%M%S)"
-BENCH_SESSION="ssd-bench-${STAMP}"
+if [[ -n "${REUSE_SESSION}" ]]; then
+    BENCH_SESSION="${REUSE_SESSION}"
+    SHOULD_STOP="${STOP_AFTER}"
+    if [[ "${SHOULD_STOP}" == "auto" ]]; then
+        SHOULD_STOP="0"
+    fi
+else
+    BENCH_SESSION="ssd-bench-${STAMP}"
+    SHOULD_STOP="${STOP_AFTER}"
+    if [[ "${SHOULD_STOP}" == "auto" ]]; then
+        SHOULD_STOP="1"
+    fi
+fi
+
 TMP_WORK="$(mktemp -d "/tmp/ssd_llm_colab_${STAMP}_XXXX")"
-SRC_TAR="${TMP_WORK}/ssd_llm_src.tar.gz"
-REMOTE_JOB_PY="${TMP_WORK}/remote_baseline_job.py"
-ACTIVE_BENCH=0
+REMOTE_JOB_PY="${TMP_WORK}/remote_git_drive_job.py"
+ACTIVE_EPHEMERAL=0
 
 cleanup() {
     local exit_code=$?
-    if [[ "${ACTIVE_BENCH}" == "1" ]]; then
+    if [[ "${ACTIVE_EPHEMERAL}" == "1" && "${SHOULD_STOP}" == "1" ]]; then
         echo ""
         echo "=== [清理保护] 正在停止远端 Colab GPU 实例 (${BENCH_SESSION}) 停止扣费 ==="
         "${COLAB_BIN}" stop -s "${BENCH_SESSION}" >/dev/null 2>&1 || true
@@ -58,15 +132,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "=== [1/5] 检查 Colab 账户 CU 余额与源码状态 ==="
+echo "=== [2/5] 检查 Colab CU 余额并准备会话 (${BENCH_SESSION}) ==="
 "${COLAB_BIN}" usage
 
-if ! grep -q "pinned_stage_pool" "${REPO_ROOT}/src/llama-moe-slot.cpp"; then
-    echo "错误：当前源码缺少 pinned_stage_pool (CUDA + O_DIRECT 支持)！" >&2
-    exit 1
+if [[ -z "${REUSE_SESSION}" ]]; then
+    "${COLAB_BIN}" new -s "${BENCH_SESSION}" --gpu "${GPU_TARGET}"
+    ACTIVE_EPHEMERAL=1
+    if [[ -t 0 && "${MOUNT_DRIVE:-1}" == "1" ]]; then
+        echo "检测到交互式终端，正在挂载 Google Drive (/content/drive) 以复用/归档云盘模型与结果 ..."
+        "${COLAB_BIN}" drivemount -s "${BENCH_SESSION}" /content/drive || echo "警告：云盘未挂载，本次将回退使用实例本地磁盘。"
+    fi
+else
+    echo "复用已有 Colab 会话: ${BENCH_SESSION} (结束后 stop=${SHOULD_STOP})"
+    ACTIVE_EPHEMERAL=1
 fi
-git -C "${REPO_ROOT}" archive --format=tar.gz -o "${SRC_TAR}" HEAD
-ls -lh "${SRC_TAR}"
 
 cat <<EOF > "${REMOTE_JOB_PY}"
 import os
@@ -78,17 +157,17 @@ import threading
 import time
 from pathlib import Path
 
-REPO_DIR       = "/content/ssd_llm"
-LOCAL_LES_PATH = "/content/${LES_FILENAME}"
-OUT_DIR        = Path("/content/bench_out")
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-HF_REPO_ID  = "bartowski/Qwen_Qwen3.6-35B-A3B-GGUF"
-HF_Q8_FILE  = "Qwen_Qwen3.6-35B-A3B-Q8_0.gguf"
-HF_IMATRIX  = "Qwen_Qwen3.6-35B-A3B-imatrix.gguf"
-N_PREDICT   = int("${N_PREDICT}")
-IO_THREADS  = int("${IO_THREADS}")
-PROMPT_TEXT = (
+REPO_URL       = "${HTTPS_REPO_URL}"
+GIT_SHA        = "${GIT_SHA}"
+GIT_SHORT_SHA  = "${GIT_SHORT_SHA}"
+GH_TOKEN       = "${GH_TOKEN}"
+REPO_DIR       = Path("/content/ssd_llm")
+DRIVE_ROOT     = Path("${DRIVE_ROOT}")
+LOCAL_LES_PATH = Path("/content/${LES_FILENAME}")
+STAMP          = "${STAMP}"
+N_PREDICT      = int("${N_PREDICT}")
+IO_THREADS     = int("${IO_THREADS}")
+PROMPT_TEXT    = (
     "Explain how asynchronous NVMe SSD expert streaming hides PCIe and flash "
     "read latency during sparse Mixture-of-Experts LLM decoding."
 )
@@ -99,69 +178,64 @@ gpu_line = subprocess.check_output(
 ).strip().splitlines()[0]
 parts = [x.strip() for x in gpu_line.split(",")]
 gpu_name, gpu_cc, gpu_total_mib = parts[0], parts[1], float(parts[2])
+gpu_slug = gpu_name.replace(" ", "_").replace("/", "_")
 print(f"[Remote] GPU={gpu_name} (SM {gpu_cc}, {gpu_total_mib:.0f} MiB VRAM)", flush=True)
 subprocess.run(["df", "-h", "/content"], check=False)
 
-Path(REPO_DIR).mkdir(parents=True, exist_ok=True)
-subprocess.run(["tar", "-xzf", "/content/ssd_llm_src.tar.gz", "-C", REPO_DIR], check=True)
+# 1. 从 GitHub 克隆 / 更新精确提交 (不把 Token 写入 .git/config)
+git_env = os.environ.copy()
+git_env["GIT_TERMINAL_PROMPT"] = "0"
+git_extra_cfg = []
+if GH_TOKEN and REPO_URL.startswith("https://github.com/"):
+    import base64
+    basic = base64.b64encode(f"x-access-token:{GH_TOKEN}".encode()).decode()
+    git_extra_cfg = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
 
-cuda_build = f"{REPO_DIR}/build-cuda"
-print("[Remote 1/4] 编译 GGML_CUDA (llama-quantize / llama-cli / llama-bench / llama-perplexity) ...", flush=True)
+if not (REPO_DIR / ".git").exists():
+    if REPO_DIR.exists():
+        shutil.rmtree(REPO_DIR)
+    print(f"[Remote 1/4] 从 GitHub 克隆仓库 {REPO_URL} ...", flush=True)
+    subprocess.run(["git", *git_extra_cfg, "clone", REPO_URL, str(REPO_DIR)], env=git_env, check=True)
+else:
+    print(f"[Remote 1/4] 从 GitHub 拉取最新更新 {REPO_URL} ...", flush=True)
+    subprocess.run(["git", "-C", str(REPO_DIR), *git_extra_cfg, "fetch", "origin"], env=git_env, check=True)
+
+subprocess.run(["git", "-C", str(REPO_DIR), "checkout", "--force", GIT_SHA], env=git_env, check=True)
+verified_sha = subprocess.check_output(["git", "-C", str(REPO_DIR), "rev-parse", "--short", "HEAD"], text=True).strip()
+print(f"[Remote 1/4] 已检出精确代码提交: {verified_sha}", flush=True)
+
+# 2. 编译 GGML_CUDA
+cuda_build = REPO_DIR / "build-cuda"
+print("[Remote 2/4] 编译 GGML_CUDA (llama-quantize / llama-cli / llama-bench / llama-perplexity) ...", flush=True)
 subprocess.run([
-    "cmake", "-B", cuda_build, "-S", REPO_DIR,
+    "cmake", "-B", str(cuda_build), "-S", str(REPO_DIR),
     "-DGGML_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=native",
     "-DCMAKE_BUILD_TYPE=Release",
     "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
     "-DLLAMA_BUILD_SERVER=ON", "-DLLAMA_BUILD_UI=OFF",
 ], check=True)
 subprocess.run([
-    "cmake", "--build", cuda_build,
+    "cmake", "--build", str(cuda_build),
     "--target", "llama-quantize", "llama-cli", "llama-bench", "llama-perplexity",
     "-j", str(os.cpu_count() or 4),
 ], check=True)
 
-if not os.path.exists(LOCAL_LES_PATH):
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub"], check=True)
-    from huggingface_hub import hf_hub_download
+# 3. 准备模型（优先从 Google Drive MyDrive/ssd_llm/models/ 缓存拷贝至本地 /content SSD；首次缺失则构建并回写云盘）
+print("[Remote 3/4] 同步/准备 .les.gguf 模型 ...", flush=True)
+subprocess.run([
+    sys.executable, str(REPO_DIR / "scripts" / "prepare_les_model.py"),
+    "--repo-dir", str(REPO_DIR),
+    "--build-dir", str(cuda_build),
+    "--local-path", str(LOCAL_LES_PATH),
+    "--drive-root", str(DRIVE_ROOT),
+], check=True)
 
-    raw_dir = Path("/content/raw_hf")
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[Remote 2/4] 从 HuggingFace 高速拉取 {HF_Q8_FILE} 与 {HF_IMATRIX} ...", flush=True)
-    imatrix_p = hf_hub_download(repo_id=HF_REPO_ID, filename=HF_IMATRIX, local_dir=str(raw_dir))
-    q8_p      = hf_hub_download(repo_id=HF_REPO_ID, filename=HF_Q8_FILE, local_dir=str(raw_dir))
-
-    uniform_gguf = "/content/Qwen3.6-35B-A3B-uniform-q4k.gguf"
-    print("[Remote 3/4] 固定三族路由专家为统一 q4_k 并量化 ...", flush=True)
-    subprocess.run([
-        f"{cuda_build}/bin/llama-quantize",
-        "--allow-requantize",
-        "--leave-output-tensor",
-        "--imatrix", imatrix_p,
-        "--tensor-type", "ffn_gate_exps=q4_k",
-        "--tensor-type", "ffn_up_exps=q4_k",
-        "--tensor-type", "ffn_down_exps=q4_k",
-        "--tensor-type", "ffn_gate_up_exps=q4_k",
-        q8_p,
-        uniform_gguf,
-        "Q4_K_M",
-    ], check=True)
-    shutil.rmtree(raw_dir, ignore_errors=True)
-
-    conv_py = f"{REPO_DIR}/tools/moe/convert_les_gguf.py"
-    print("[Remote 3.5/4] 执行 convert_les_gguf.py pack & verify ...", flush=True)
-    subprocess.run([
-        sys.executable, conv_py, "pack",
-        "--model", uniform_gguf, "--out", LOCAL_LES_PATH,
-    ], check=True)
-    subprocess.run([
-        sys.executable, conv_py, "verify",
-        "--model", uniform_gguf, "--packed", LOCAL_LES_PATH,
-    ], check=True)
-    os.remove(uniform_gguf)
-
-llama_cli = f"{cuda_build}/bin/llama-cli"
-model_mib = os.path.getsize(LOCAL_LES_PATH) / (1024 ** 2)
-print(f"[Remote 4/4] 开始执行 Linux O_DIRECT + CUDA 受限槽位 Baseline 矩阵 ({model_mib:.0f} MiB) ...", flush=True)
+# 4. 执行 O_DIRECT + CUDA 受限槽位 Baseline 矩阵
+OUT_DIR = Path(f"/content/bench_out_{STAMP}_{verified_sha}")
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+llama_cli = str(cuda_build / "bin" / "llama-cli")
+model_mib = LOCAL_LES_PATH.stat().st_size / (1024 ** 2)
+print(f"[Remote 4/4] 开始执行 Linux O_DIRECT + CUDA 受限槽位评测 ({model_mib:.0f} MiB, commit={verified_sha}) ...", flush=True)
 
 
 def run_case(name: str, bank: int, win: int, lookahead: int, sweep_file: str = ""):
@@ -184,7 +258,7 @@ def run_case(name: str, bank: int, win: int, lookahead: int, sweep_file: str = "
         env["LLAMA_MOE_SWEEP"] = sweep_file
 
     cmd = [
-        llama_cli, "-m", LOCAL_LES_PATH, "-ngl", "999",
+        llama_cli, "-m", str(LOCAL_LES_PATH), "-ngl", "999",
         "--direct-io", "--moe-slot-bank", str(bank),
         "-p", PROMPT_TEXT, "-n", str(N_PREDICT), "--temp", "0", "-no-cnv",
     ]
@@ -215,7 +289,7 @@ def run_case(name: str, bank: int, win: int, lookahead: int, sweep_file: str = "
 
     log_txt = (
         proc.stdout
-        + f"\\n[bench_meta] GPU={gpu_name} PEAK_VRAM_MIB={peak_vram[0]:.1f} WALL_SEC={time.time()-t0:.2f} EXIT={proc.returncode}\\n"
+        + f"\\n[bench_meta] GPU={gpu_name} GIT_COMMIT={verified_sha} PEAK_VRAM_MIB={peak_vram[0]:.1f} WALL_SEC={time.time()-t0:.2f} EXIT={proc.returncode}\\n"
     )
     (OUT_DIR / f"{name}.log").write_text(log_txt, encoding="utf-8")
     for ln in log_txt.splitlines():
@@ -239,33 +313,43 @@ run_case("04_B2_win16_la8", bank=128, win=16, lookahead=8)
 run_case("05_B2_win24_la8", bank=128, win=24, lookahead=8, sweep_file=sweep_p)
 run_case("06_B2_win32_la8", bank=128, win=32, lookahead=8)
 
+subprocess.run([
+    sys.executable, str(REPO_DIR / "bench" / "parse_les_logs.py"), str(OUT_DIR),
+    "--sweep", sweep_p,
+    "--csv", str(OUT_DIR / "summary.csv"),
+    "--md", str(OUT_DIR / "summary.md"),
+], check=True)
+
+# 若已挂载 Google Drive，直接将整套实验结果归档至 MyDrive/ssd_llm/results/
+if DRIVE_ROOT.parent.exists() and os.access(DRIVE_ROOT.parent, os.W_OK):
+    drive_res = DRIVE_ROOT / "results" / f"colab_{gpu_slug}_{STAMP}_{verified_sha}"
+    drive_res.mkdir(parents=True, exist_ok=True)
+    for f in sorted(OUT_DIR.iterdir()):
+        shutil.copy2(f, drive_res / f.name)
+    print(f"[Remote] 实验结果已自动归档至 Google Drive: {drive_res}", flush=True)
+
 with tarfile.open("/content/bench_results.tar.gz", "w:gz") as tf:
     for f in sorted(OUT_DIR.iterdir()):
         tf.add(f, arcname=f.name)
 print("[Remote] 全部评测完成，已生成 /content/bench_results.tar.gz", flush=True)
 EOF
 
-echo ""
-echo "=== [2/5] 创建远端 Colab GPU 实例 (${BENCH_SESSION}, --gpu ${GPU_TARGET}) ==="
-"${COLAB_BIN}" new -s "${BENCH_SESSION}" --gpu "${GPU_TARGET}"
-ACTIVE_BENCH=1
-
-echo "=== [3/5] 上传本机最新源码包并启动远端编译、打包与 O_DIRECT 评测 ==="
-"${COLAB_BIN}" upload -s "${BENCH_SESSION}" "${SRC_TAR}" "/content/ssd_llm_src.tar.gz"
+echo "=== [3/5] 远端从 GitHub 检出 ${GIT_SHORT_SHA}、从云盘同步模型并运行 O_DIRECT 评测 ==="
 "${COLAB_BIN}" exec -s "${BENCH_SESSION}" -f "${REMOTE_JOB_PY}"
 
-LOCAL_RES_DIR="${REPO_ROOT}/bench/results/colab_${GPU_TARGET}_${STAMP}"
+LOCAL_RES_DIR="${REPO_ROOT}/bench/results/colab_${GPU_TARGET}_${STAMP}_${GIT_SHORT_SHA}"
 mkdir -p "${LOCAL_RES_DIR}"
-echo "=== [4/5] 拉回全部评测日志与路由轨迹至 ${LOCAL_RES_DIR} ==="
+echo "=== [4/5] 拉回评测日志与汇总表至本机 ${LOCAL_RES_DIR} ==="
 "${COLAB_BIN}" download -s "${BENCH_SESSION}" "/content/bench_results.tar.gz" "${LOCAL_RES_DIR}/bench_results.tar.gz"
 tar -xzf "${LOCAL_RES_DIR}/bench_results.tar.gz" -C "${LOCAL_RES_DIR}"
 rm -f "${LOCAL_RES_DIR}/bench_results.tar.gz"
 
-echo "=== [5/5] 立即释放 Colab GPU 实例 (${BENCH_SESSION}) 并生成本地对比汇总表 ==="
-"${COLAB_BIN}" stop -s "${BENCH_SESSION}"
-ACTIVE_BENCH=0
+if [[ "${SHOULD_STOP}" == "1" ]]; then
+    echo "=== [5/5] 释放 Colab GPU 实例 (${BENCH_SESSION}) ==="
+    "${COLAB_BIN}" stop -s "${BENCH_SESSION}"
+    ACTIVE_EPHEMERAL=0
+else
+    echo "=== [5/5] 保留持久会话 (${BENCH_SESSION}) 在线；不用时请执行: ${COLAB_BIN} stop -s ${BENCH_SESSION} ==="
+fi
 
-python3 "${REPO_ROOT}/bench/parse_les_logs.py" "${LOCAL_RES_DIR}" \
-    --sweep "${LOCAL_RES_DIR}/sweep_win24_la8.txt" \
-    --csv "${LOCAL_RES_DIR}/summary.csv" \
-    --md "${LOCAL_RES_DIR}/summary.md"
+cat "${LOCAL_RES_DIR}/summary.md"

@@ -177,9 +177,12 @@ tools/omni/**/pt/
 tools/omni/**/*.onnx
 tools/omni/**/*.plan
 
-# SSD-LLM training & raw benchmark outputs
+# SSD-LLM training, models & raw benchmark outputs (archived in Google Drive MyDrive/ssd_llm/)
 train/data/
 train/outputs/
 train/checkpoints/
-bench/results/raw/
+bench/results/*
+!bench/results/.gitkeep
+build-*/
+*.gguf
 *.les.gguf
