@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 在用户原生 tmux 会话中通过 agy CLI (hy 模型) 自动执行并盯盘 Colab 实验
-# （统一架构：GitHub 推送/拉取代码 + Google Drive MyDrive/ssd_llm/ 存取模型与实验结果）
+# 在用户原生 tmux 会话中通过 agy CLI (hy 模型) 自动推送 GitHub 并执行 Colab WP1+WP2+WP3 评测
 # ==============================================================================
 set -uo pipefail
 
@@ -14,15 +13,12 @@ COLAB_SESSION="${1:-ssd-l4}"
 GPU_TARGET="${2:-L4}"
 
 echo "======================================================================"
-echo "  SSD-LLM 实验盯盘任务 (GitHub + Google Drive | agy CLI + hy 模型)"
+echo "  SSD-LLM WP1+WP2+WP3 实验盯盘任务 (GitHub + Google Drive | agy CLI)"
 echo "  当前最新提交: $(git log -n 1 --oneline)"
 echo "  目标 Colab 会话: ${COLAB_SESSION} (${GPU_TARGET})"
 echo "======================================================================"
 
-echo "[1/2] 查询 agy models 匹配 hy 模型..."
 MODELS_OUT="$(/opt/homebrew/bin/agy models 2>&1 || true)"
-echo "${MODELS_OUT}"
-
 HY_MODEL="${AGY_MODEL:-}"
 if [[ -z "${HY_MODEL}" ]]; then
     HY_MODEL="$(python3 - "${MODELS_OUT}" <<'PY'
@@ -41,21 +37,21 @@ PY
 )"
 fi
 
-echo ""
-echo "[2/2] 选定模型: ${HY_MODEL}，正在启动 agy (GitHub + Google Drive 模式)..."
-echo ""
-
 read -r -d '' AGY_TASK <<EOF || true
-你正在 /Users/asuad/workplace/graduation/code/ssd_llm 仓库中工作。项目现已全面切换为 **GitHub 同步源码 + Google Drive (/content/drive/MyDrive/ssd_llm/) 存储模型与实验结果** 的标准架构（严禁再打 ssd_llm_src.tar.gz 代码包上传）。
+你正在 /Users/asuad/workplace/graduation/code/ssd_llm 仓库中工作，本地已完成 WP1+WP2 共享槽位核心与双平台特化传输流水线、WP3 两阶段自蒸馏套件及 WP4 微秒探针分析器。
 
-执行规范与步骤：
-1. 检查本地 Git 状态与远程 \`origin\`：确保本地最新提交已 \`git push origin main\`。
-2. 检查 \`colab usage\` 与 \`colab sessions\`：
-   - 若用户已通过 \`bash scripts/colab_mount_session.sh ${GPU_TARGET} ${COLAB_SESSION}\` 创建并挂载好 Google Drive 的会话 \`${COLAB_SESSION}\`，直接运行：
-     \`bash scripts/colab_cli_baseline.sh ${GPU_TARGET} --session ${COLAB_SESSION} --stop-after\`
-   - 远端会自动从 GitHub 检出精确 commit SHA，优先从 \`/content/drive/MyDrive/ssd_llm/models/Qwen3.6-35B-A3B-q4k.les.gguf\` 暂存模型到本地 \`/content/\` SSD（首次缺失时自动打包并写回云盘永久复用），跑完真 B1 与真 B2 矩阵后同时归档至云盘 \`MyDrive/ssd_llm/results/\` 与本地 \`bench/results/\`。
-3. 实时检查日志：确认 \`[les] decode-cache: 41 层绑定 decode 张量\` 生效、Decode 命中率 > 0、B2 的 \`pfread\` > 0。
-4. 实验结束后确认 \`colab sessions\` 无遗留空转计费实例。
+请按顺序执行：
+1. 同步代码至 GitHub \`origin\`：
+   - 若 \`git remote get-url origin\` 尚未配置，运行 \`bash scripts/setup_github_remote.sh --public\` 创建公开纯代码仓并推送 \`main\`；
+   - 若已配置 \`origin\`，直接运行 \`git push -u origin main\`。
+2. 启动/复用 Colab ${GPU_TARGET} 会话并验证 WP1+WP2+WP3：
+   - 先运行 \`bash scripts/colab_cli_baseline.sh ${GPU_TARGET}\`（若已有挂载好 Google Drive 的会话 \`${COLAB_SESSION}\` 则加 \`--session ${COLAB_SESSION} --stop-after\`）；
+   - 在远端实例上同时执行 \`python3 /content/ssd_llm/train/verify_wp3_pipeline.py\` 验证 PyTorch 两阶段自蒸馏 + \`la.gguf\` 导出闭环；
+   - 拉回本地 \`bench/results/\` 后，运行 \`python3 bench/analyze_stage_profile.py <本次结果目录> --base-c 24 --md <本次结果目录>/stage_breakdown.md\` 生成四段时序拆解与非均匀窗口配额表。
+3. 验收核查：
+   - \`verify_moe_pipeline.py\` 在 CUDA \`-ngl 99\` 下全部通过；
+   - \`01..07\` 消融日志中 \`transport=discrete-staged-h2d-subpipe\`、\`pfskip=0\`、\`dup_reads=0\`、\`majflt_decode=0\`、\`seeded > 0\`；
+   - 实验结束后确认 \`colab sessions\` 无遗留空转计费实例。
 EOF
 
 /opt/homebrew/bin/agy \
