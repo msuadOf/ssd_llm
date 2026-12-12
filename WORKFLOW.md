@@ -2,7 +2,7 @@
 
 项目采用 **GitHub 统一托管全部代码与 Colab `.ipynb` 工作簿 + Google Drive (`MyDrive/ssd_llm/`) 仅存大模型权重与实验结果** 的架构：
 
-- **Colab 直接连 GitHub（不在云盘存 `.ipynb` 副本）**：Google Colab 原生支持直接连接你的 GitHub 账号（`文件 -> 打开笔记本 -> GitHub`，或直接访问 `https://colab.research.google.com/github/<你的用户名>/ssd_llm/blob/main/notebooks/colab_bench.ipynb`），在 Colab 网页端修改笔记本后也可直接 `在 GitHub 中保存副本 (Save a copy in GitHub)`，彻底避免云盘与 Git 仓库双端版本分裂。
+- **Colab 直接连 GitHub（不在云盘存 `.ipynb` 副本）**：Google Colab 原生支持直接连接你的 GitHub 账号（`文件 -> 打开笔记本 -> GitHub`，或直接访问 `https://colab.research.google.com/github/msuadOf/ssd_llm/blob/main/notebooks/colab_bench.ipynb`），在 Colab 网页端修改笔记本后也可直接 `在 GitHub 中保存副本 (Save a copy in GitHub)`，彻底避免云盘与 Git 仓库双端版本分裂。
 - **云盘只存大体积二进制与实验归档**：`MyDrive/ssd_llm/models/`（`18.98 GiB` `.les.gguf` 与 `la2` 路由器权重）、`checkpoints/`、`results/`。
 
 ## 1. 职责边界
@@ -32,6 +32,6 @@ bash scripts/setup_github_remote.sh
 ```
 
 推送完成后：
-1. **Colab 原生直连 GitHub（最省心，无需本机挂 CLI 会话）**：直接点开脚本输出的 `https://colab.research.google.com/github/<你的用户名>/ssd_llm/blob/main/notebooks/colab_bench.ipynb`（或在 Colab 菜单点 `文件 -> 打开笔记本 -> GitHub` 选中该仓库），点 **全部运行** 即可一键完成 `drive.mount('/content/drive')`、拉取编译 C++、复用云盘模型并将结果写回 `MyDrive/ssd_llm/results/`。
+1. **Colab 原生直连 GitHub（最省心，无需本机挂 CLI 会话）**：直接点开脚本输出的 `https://colab.research.google.com/github/msuadOf/ssd_llm/blob/main/notebooks/colab_bench.ipynb`（或在 Colab 菜单点 `文件 -> 打开笔记本 -> GitHub` 选中该仓库），点 **全部运行** 即可一键完成 `drive.mount('/content/drive')`、拉取编译 C++、复用云盘模型并将结果写回 `MyDrive/ssd_llm/results/`。
 2. **本地终端 / `tmux` CLI 驱动（可选）**：运行一次 `bash scripts/colab_mount_session.sh L4 ssd-l4` 后，可通过 `bash scripts/colab_cli_baseline.sh L4 --session ssd-l4` 命令行驱动。
 3. **`/data2` 与 4090 服务器同步**：代码直接 `git pull`，模型与结果用 `bash scripts/drive_sync.sh pull-models` / `pull-results`。
