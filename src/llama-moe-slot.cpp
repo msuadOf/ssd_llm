@@ -1333,7 +1333,10 @@ struct llama_moe_slot_runtime::impl {
             : (any_device_upload ? "discrete-staged-h2d-subpipe" : "uma-direct-preadv");
         if (transport) {
             transport->drain();
+            log_io("final");
             transport.reset();
+        } else {
+            log_io("final");
         }
         const uint64_t maj_dec = majflt_decode_delta.load(std::memory_order_relaxed);
         prof.report(tr_name.c_str(), stats, n_decode_step, maj_dec);

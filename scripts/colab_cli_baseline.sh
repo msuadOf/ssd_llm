@@ -220,6 +220,12 @@ subprocess.run([
     "-j", str(os.cpu_count() or 4),
 ], check=True)
 
+# 2.5 在真实 CUDA 硬件上首先执行 WP1+WP2 合成双架构 (olmoe + qwen35moe) 全链路零缺页与逐字节一致性回归断言
+print("[Remote 2.5/4] 执行 CUDA 硬件端到端回归测试 (bench/verify_moe_pipeline.py) ...", flush=True)
+verify_env = os.environ.copy()
+verify_env["LLAMA_COMPLETION_BIN"] = str(cuda_build / "bin" / "llama-completion")
+subprocess.run([sys.executable, str(REPO_DIR / "bench" / "verify_moe_pipeline.py")], env=verify_env, check=True)
+
 # 3. 准备模型（优先从 Google Drive MyDrive/ssd_llm/models/ 缓存拷贝至本地 /content SSD；首次缺失则构建并回写云盘）
 print("[Remote 3/4] 同步/准备 .les.gguf 模型 ...", flush=True)
 subprocess.run([
@@ -230,18 +236,24 @@ subprocess.run([
     "--drive-root", str(DRIVE_ROOT),
 ], check=True)
 
-# 4. 执行 O_DIRECT + CUDA 受限槽位 Baseline 矩阵
+# 4. 执行 O_DIRECT + CUDA 受限槽位 WP1+WP2 消融评测矩阵
 OUT_DIR = Path(f"/content/bench_out_{STAMP}_{verified_sha}")
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 llama_cli = str(cuda_build / "bin" / "llama-completion")
 model_mib = LOCAL_LES_PATH.stat().st_size / (1024 ** 2)
-print(f"[Remote 4/4] 开始执行 Linux O_DIRECT + CUDA 受限槽位评测 ({model_mib:.0f} MiB, commit={verified_sha}) ...", flush=True)
+print(f"[Remote 4/4] 开始执行 Linux O_DIRECT + CUDA WP1+WP2 消融评测 ({model_mib:.0f} MiB, commit={verified_sha}) ...", flush=True)
 
 
-def run_case(name: str, bank: int, win: int, lookahead: int, sweep_file: str = ""):
+def run_case(name: str, bank: int, win: int, lookahead: int,
+             sweep_file: str = "", extra_env: dict | None = None):
     env = os.environ.copy()
+    for k in list(env.keys()):
+        if k.startswith("LLAMA_MOE_"):
+            del env[k]
     env["LLAMA_MOE_F_NOCACHE"] = "1"
     env["LLAMA_MOE_IO_THREADS"] = str(IO_THREADS)
+    env["LLAMA_MOE_PROFILE_STAGES"] = "1"
+    env["LLAMA_MOE_PROFILE_CSV"] = str(OUT_DIR / f"{name}_stages.csv")
     if bank > 0:
         env["LLAMA_MOE_DECODE_WINDOW"] = str(win)
         if lookahead <= 0:
@@ -250,18 +262,18 @@ def run_case(name: str, bank: int, win: int, lookahead: int, sweep_file: str = "
         else:
             env["LLAMA_MOE_LOOKAHEAD_PREFETCH"] = "1"
             env["LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH"] = str(lookahead)
-    else:
-        env.pop("LLAMA_MOE_DECODE_WINDOW", None)
-        env.pop("LLAMA_MOE_LOOKAHEAD_PREFETCH", None)
-        env.pop("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", None)
     if sweep_file:
         env["LLAMA_MOE_SWEEP"] = sweep_file
+    if extra_env:
+        env.update({k: str(v) for k, v in extra_env.items()})
 
     cmd = [
         llama_cli, "-m", str(LOCAL_LES_PATH), "-ngl", "999",
-        "--direct-io", "--moe-slot-bank", str(bank),
+        "--direct-io",
         "-p", PROMPT_TEXT, "-n", str(N_PREDICT), "--temp", "0", "-no-cnv",
     ]
+    if bank > 0:
+        cmd.extend(["--moe-slot-bank", str(bank)])
     peak_vram = [0.0]
     done = [False]
 
@@ -281,7 +293,7 @@ def run_case(name: str, bank: int, win: int, lookahead: int, sweep_file: str = "
 
     th = threading.Thread(target=poll_vram, daemon=True)
     th.start()
-    print(f"\\n>>> 运行 {name} (bank={bank}, window={win}, lookahead={lookahead})", flush=True)
+    print(f"\\n>>> 运行 {name} (bank={bank}, window={win}, lookahead={lookahead}, extra={extra_env or {}})", flush=True)
     t0 = time.time()
     proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     done[0] = True
@@ -304,14 +316,23 @@ if gpu_total_mib >= model_mib + 3500:
 else:
     print(f"[Remote] 跳过 G0 全显存常驻 ({gpu_name} {gpu_total_mib:.0f} MiB < ~{model_mib+3500:.0f} MiB)", flush=True)
 
-run_case("01_B1_win16_la0", bank=128, win=16, lookahead=0)
-run_case("02_B1_win24_la0", bank=128, win=24, lookahead=0)
-run_case("03_B1_win32_la0", bank=128, win=32, lookahead=0)
+# WP1+WP2 逐项消融对比：
+run_case("01_B1_lru_noseed_win24", bank=128, win=24, lookahead=0,
+         extra_env={"LLAMA_MOE_CACHE_POLICY": "lru", "LLAMA_MOE_PREFILL_SEED": "0"})
+run_case("02_B1_lfu_seed_win24", bank=128, win=24, lookahead=0)
+run_case("03_B1_lfu_seed_win32", bank=128, win=32, lookahead=0)
 
 sweep_p = str(OUT_DIR / "sweep_win24_la8.txt")
-run_case("04_B2_win16_la8", bank=128, win=16, lookahead=8)
-run_case("05_B2_win24_la8", bank=128, win=24, lookahead=8, sweep_file=sweep_p)
-run_case("06_B2_win32_la8", bank=128, win=32, lookahead=8)
+run_case("04_B2_subpipe_win24_la8_kb0", bank=128, win=24, lookahead=8, sweep_file=sweep_p,
+         extra_env={"LLAMA_MOE_MATMUL_SPLIT": "0"})
+run_case("05_B2_subpipe_win24_la8_kb2", bank=128, win=24, lookahead=8,
+         extra_env={"LLAMA_MOE_MATMUL_SPLIT": "2"})
+
+skew_win = "0:32,1:32"
+run_case("06_Commit2_untrained_win24_kb0", bank=128, win=24, lookahead=8,
+         extra_env={"LLAMA_MOE_COMMIT_SPAN": "2", "LLAMA_MOE_LAYER_WINDOWS": skew_win, "LLAMA_MOE_MATMUL_SPLIT": "0"})
+run_case("07_Commit2_untrained_win24_kb2", bank=128, win=24, lookahead=8,
+         extra_env={"LLAMA_MOE_COMMIT_SPAN": "2", "LLAMA_MOE_LAYER_WINDOWS": skew_win, "LLAMA_MOE_MATMUL_SPLIT": "2"})
 
 subprocess.run([
     sys.executable, str(REPO_DIR / "bench" / "parse_les_logs.py"), str(OUT_DIR),

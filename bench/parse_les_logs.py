@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-解析 ssd_llm (llama-cli / llama-bench) 输出的 [les] 诊断日志、推理吞吐指标与路由轨迹 (LLAMA_MOE_SWEEP)，
-自动汇总生成 Markdown 对比表与 CSV 数据文件，用于 Baseline 与后续双层提交式前瞻消融实验对比。
-
-用法示例：
-  python3 bench/parse_les_logs.py bench/results/colab_L4/*.log \
-      --sweep bench/results/colab_L4/sweep_win24_la8.txt \
-      --csv bench/results/colab_L4/summary.csv \
-      --md  bench/results/colab_L4/summary.md
+解析 ssd_llm (llama-completion / llama-cli / llama-bench) 输出的 [les] 诊断日志、
+微秒级全阶段探针 (prof-summary)、推理吞吐指标与路由轨迹 (LLAMA_MOE_SWEEP)，
+自动汇总生成 Markdown 对比表与 CSV 数据文件，同时兼容旧版 Baseline 与新版 WP1+WP2 探针格式。
 """
 
 from __future__ import annotations
@@ -33,6 +28,8 @@ class RunMetrics:
     bank: int = 0
     window: int = 0
     prefetch_k: int = 0
+    commit_span: int = 0
+    wave_kb: int = 0
     window_bind_failed: bool = False
     prefill_tps: Optional[float] = None
     decode_tps: Optional[float] = None
@@ -40,29 +37,38 @@ class RunMetrics:
     n_decode_tokens: Optional[int] = None
     miss: int = 0
     dec_hits: int = 0
+    dec_joins: int = 0
     dec_misses: int = 0
+    seeded: int = 0
     bytes_mib: float = 0.0
     pread_ms: float = 0.0
     h2d_ms: float = 0.0
+    wait_a_us: float = 0.0
+    wave_a_us: float = 0.0
+    wait_b_us: float = 0.0
     pfread: int = 0
     pfskip: int = 0
     pfhit: int = 0
     pfpub: int = 0
+    dup_reads: int = 0
+    majflt_decode: int = 0
     peak_mem_mib: Optional[float] = None
 
 
-RE_INIT = re.compile(
-    r"\[les\]\s+init\b.*?\bbank=(\d+)\b"
-    r"(?:.*?\btransfer=([A-Za-z0-9_-]+))?"
-    r"(?:.*?\bstage=([A-Za-z0-9_-]+))?"
-)
-RE_DECODE_CACHE = re.compile(
+RE_INIT = re.compile(r"\[les\]\s+init\b(?P<rest>.*)")
+RE_DECODE_CACHE_OLD = re.compile(
     r"\[les\]\s+decode-cache:\s+on\s+cache=(\d+)\s*\+\s*prefetch=(\d+)"
 )
+RE_DECODE_CACHE_NEW = re.compile(
+    r"\[les\]\s+decode-cache:.*?c=(\d+)\s*\+\s*prefetch=(\d+)"
+)
+RE_WAVE_AB = re.compile(r"\[les\]\s+wave-a/b:.*?K_B=(\d+)")
 RE_DECODE_BIND_FAIL = re.compile(r"\[les\]\s+decode-cache:\s+绑定失败")
-RE_DECODE_STEP = re.compile(r"\[les\]\s+decode\s+#\d+\b.*?\bmiss=(\d+)\s+hit=(\d+)")
+RE_DECODE_STEP = re.compile(
+    r"\[les\]\s+decode\s+#\d+\b.*?\bmiss=(?P<miss>\d+)(?:\s+join=(?P<join>\d+))?\s+hit=(?P<hit>\d+)"
+)
 RE_ODIRECT_ON = re.compile(r"\[les\]\s+O_DIRECT\s+已启用")
-RE_NOCACHE_ON = re.compile(r"\[les\]\s+experts\s+读绕过\s+page\s+cache")
+RE_NOCACHE_ON = re.compile(r"\[les\]\s+(?:experts\s+读绕过\s+page\s+cache|F_NOCACHE)")
 RE_ODIRECT_FALLBACK = re.compile(r"\[les\]\s+O_DIRECT.*回退")
 
 RE_TOTAL = re.compile(
@@ -71,7 +77,10 @@ RE_TOTAL = re.compile(
     r"bytes=(?P<bytes>[0-9.]+)\s*MiB\s+"
     r"pread=(?P<pread>[0-9.]+)ms"
     r"(?:\s+h2d=(?P<h2d>[0-9.]+)ms)?"
+    r"(?:\s+majflt_decode=(?P<maj>\d+))?"
 )
+
+RE_PROF_SUMMARY = re.compile(r"\[les\]\s+prof-summary\[(?P<tr>[^\]]+)\]:\s*(?P<body>.*)")
 
 RE_PROMPT_EVAL = re.compile(
     r"prompt eval time\s*=\s*(?P<ms>[0-9.]+)\s*ms\s*/\s*(?P<toks>\d+)\s*tokens"
@@ -91,7 +100,7 @@ RE_KV_INT = {
 
 RE_GPU_NAME = re.compile(
     r"(?:Device\s+0:\s*|GPU=\s*|GPU:\s*|ggml_metal_device_init:\s+GPU name:\s*)"
-    r"(?P<gpu>[^\r\n,]+?)(?=\s+PEAK_VRAM_MIB=|\s*\(|$)"
+    r"(?P<gpu>[^\r\n,]+?)(?=\s+PEAK_VRAM_MIB=|\s+GIT_COMMIT=|\s*\(|$)"
 )
 RE_PEAK_VRAM = re.compile(r"PEAK_VRAM_MIB=(?P<mib>[0-9.]+)")
 RE_MAC_FOOTPRINT = re.compile(r"(?P<bytes>\d+)\s+peak memory footprint")
@@ -100,6 +109,7 @@ RE_MAC_FOOTPRINT = re.compile(r"(?P<bytes>\d+)\s+peak memory footprint")
 def parse_log_file(path: Path) -> RunMetrics:
     m = RunMetrics(name=path.stem)
     text = path.read_text(encoding="utf-8", errors="replace")
+    has_prof_summary = False
 
     for line in text.splitlines():
         gpu_m = RE_GPU_NAME.search(line)
@@ -108,15 +118,22 @@ def parse_log_file(path: Path) -> RunMetrics:
 
         init_m = RE_INIT.search(line)
         if init_m:
-            m.bank = int(init_m.group(1))
-            if init_m.group(2):
-                m.transfer = init_m.group(2)
-            elif "preadv=on" in line:
+            rest = init_m.group("rest")
+            if bm := re.search(r"\bbank=(\d+)", rest):
+                m.bank = int(bm.group(1))
+            if cm := re.search(r"\bcommit_span=(\d+)", rest):
+                m.commit_span = int(cm.group(1))
+            if tm := re.search(r"\b(?:transport|transfer)=([A-Za-z0-9_-]+)", rest):
+                m.transfer = tm.group(1)
+            elif "preadv=on" in rest:
                 m.transfer = "preadv-zerocopy"
-            if init_m.group(3):
-                m.stage = init_m.group(3)
+            if sm := re.search(r"\bstage=([A-Za-z0-9_() -]+?)(?=\s+[a-z_]+=|$)", rest):
+                m.stage = sm.group(1).strip()
 
-        dc_m = RE_DECODE_CACHE.search(line)
+        if wm := RE_WAVE_AB.search(line):
+            m.wave_kb = int(wm.group(1))
+
+        dc_m = RE_DECODE_CACHE_NEW.search(line) or RE_DECODE_CACHE_OLD.search(line)
         if dc_m:
             m.window = int(dc_m.group(1))
             m.prefetch_k = int(dc_m.group(2))
@@ -125,9 +142,11 @@ def parse_log_file(path: Path) -> RunMetrics:
             m.window_bind_failed = True
 
         ds_m = RE_DECODE_STEP.search(line)
-        if ds_m:
-            m.dec_misses += int(ds_m.group(1))
-            m.dec_hits += int(ds_m.group(2))
+        if ds_m and not has_prof_summary:
+            m.dec_misses += int(ds_m.group("miss"))
+            m.dec_hits += int(ds_m.group("hit"))
+            if ds_m.group("join"):
+                m.dec_joins += int(ds_m.group("join"))
 
         if RE_ODIRECT_ON.search(line):
             m.direct_io = "O_DIRECT"
@@ -137,16 +156,36 @@ def parse_log_file(path: Path) -> RunMetrics:
             m.direct_io = "fallback-pagecache"
 
         tot_m = RE_TOTAL.search(line)
-        if tot_m and tot_m.group("tag") == "final":
+        if tot_m and tot_m.group("tag") in ("final", "decode"):
             m.miss = int(tot_m.group("miss"))
             m.bytes_mib = float(tot_m.group("bytes"))
             m.pread_ms = float(tot_m.group("pread"))
             if tot_m.group("h2d") is not None:
                 m.h2d_ms = float(tot_m.group("h2d"))
+            if tot_m.group("maj") is not None:
+                m.majflt_decode = int(tot_m.group("maj"))
 
-        for key, pat in RE_KV_INT.items():
-            for hit in pat.finditer(line):
-                setattr(m, key, getattr(m, key) + int(hit.group(1)))
+        ps_m = RE_PROF_SUMMARY.search(line)
+        if ps_m:
+            has_prof_summary = True
+            m.transfer = ps_m.group("tr")
+            kvs = dict(re.findall(r"([a-zA-Z0-9_]+)=([0-9.]+)", ps_m.group("body")))
+            m.dec_hits = int(float(kvs.get("hits", m.dec_hits)))
+            m.dec_joins = int(float(kvs.get("inflight_joins", m.dec_joins)))
+            m.dec_misses = int(float(kvs.get("sync_miss", m.dec_misses)))
+            m.pfread = int(float(kvs.get("pf_sub", m.pfread)))
+            m.pfpub = int(float(kvs.get("pf_pub", m.pfpub)))
+            m.pfskip = int(float(kvs.get("pfskip", 0)))
+            m.dup_reads = int(float(kvs.get("dup_reads", 0)))
+            m.seeded = int(float(kvs.get("seeded", 0)))
+            m.majflt_decode = int(float(kvs.get("majflt_decode", m.majflt_decode)))
+            m.wait_a_us = float(kvs.get("wait_a", 0.0))
+            m.wave_a_us = float(kvs.get("wave_a", 0.0))
+            m.wait_b_us = float(kvs.get("wait_b", 0.0))
+        elif not has_prof_summary:
+            for key, pat in RE_KV_INT.items():
+                for hit in pat.finditer(line):
+                    setattr(m, key, getattr(m, key) + int(hit.group(1)))
 
         pe_m = RE_PROMPT_EVAL.search(line)
         if pe_m:
@@ -168,7 +207,7 @@ def parse_log_file(path: Path) -> RunMetrics:
 
     if "--direct-io" in text or "LLAMA_MOE_F_NOCACHE=1" in text:
         if m.direct_io == "off":
-            m.direct_io = "requested"
+            m.direct_io = "F_NOCACHE/direct"
 
     return m
 
@@ -226,52 +265,55 @@ def fmt_opt(val: Optional[float], digits: int = 2) -> str:
 
 def build_markdown_report(runs: List[RunMetrics], sweep: Optional[SweepStats]) -> str:
     lines: List[str] = []
-    lines.append("## SSD-LLM Baseline 推理与 I/O 拆解对比表\n")
+    lines.append("## SSD-LLM (WP1 + WP2) 推理吞吐、微秒级阶段探针与 I/O 拆解表\n")
     headers = [
         "配置名",
-        "设备",
-        "Direct I/O",
-        "窗口 (c+K)",
-        "Decode 命中率",
-        "Prefill (tok/s)",
+        "传输后端",
+        "窗口 (c+K / S / KB)",
+        "有效命中率(含Join)",
         "Decode (tok/s)",
         "TPOT (ms)",
-        "总 Miss",
+        "wait_a/b (us)",
         "读盘 (MiB)",
-        "pread (ms)",
-        "h2d (ms)",
-        "pfread/pfskip",
-        "峰值显存/内存 (MiB)",
+        "pread/h2d (ms)",
+        "pfread/skip/dup",
+        "Seed",
+        "majflt",
+        "峰值显存 (MiB)",
     ]
     lines.append("| " + " | ".join(headers) + " |")
     lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
 
     for r in runs:
         if r.bank == 0:
-            win_str = "全驻留 (G0)"
+            win_str = f"G0 (S={r.commit_span})"
         elif r.window_bind_failed:
-            win_str = f"FALLBACK-SHARED(原{r.window}+{r.prefetch_k})"
+            win_str = f"FALLBACK({r.window}+{r.prefetch_k})"
         elif r.window > 0:
-            win_str = f"{r.window}+{r.prefetch_k} (bank={r.bank})"
+            win_str = f"{r.window}+{r.prefetch_k} S={r.commit_span} KB={r.wave_kb}"
         else:
             win_str = f"shared(bank={r.bank})"
 
-        dec_tot = r.dec_hits + r.dec_misses
-        hit_str = f"{r.dec_hits / dec_tot * 100.0:.1f}%" if dec_tot > 0 else "-"
+        dec_tot = r.dec_hits + r.dec_joins + r.dec_misses
+        if dec_tot > 0:
+            eff_pct = (r.dec_hits + r.dec_joins) / dec_tot * 100.0
+            hit_str = f"{eff_pct:.1f}% (J={r.dec_joins})"
+        else:
+            hit_str = "-"
+
         row = [
             r.name,
-            r.device,
-            r.direct_io,
+            r.transfer,
             win_str,
             hit_str,
-            fmt_opt(r.prefill_tps, 1),
             fmt_opt(r.decode_tps, 2),
             fmt_opt(r.tpot_ms, 2),
-            str(r.miss),
+            f"{r.wait_a_us:.1f}/{r.wait_b_us:.1f}",
             f"{r.bytes_mib:.1f}",
-            f"{r.pread_ms:.0f}",
-            f"{r.h2d_ms:.0f}",
-            f"{r.pfread}/{r.pfskip}",
+            f"{r.pread_ms:.0f}/{r.h2d_ms:.0f}",
+            f"{r.pfread}/{r.pfskip}/{r.dup_reads}",
+            str(r.seeded),
+            str(r.majflt_decode),
             fmt_opt(r.peak_mem_mib, 0),
         ]
         lines.append("| " + " | ".join(row) + " |")
@@ -284,7 +326,7 @@ def build_markdown_report(runs: List[RunMetrics], sweep: Optional[SweepStats]) -
         mean_temp = (sum(all_temporal) / len(all_temporal) * 100.0) if all_temporal else 0.0
         lines.append(
             f"- 采样记录总数：`{sweep.total_records}`（Top-`{sweep.top_k}`）\n"
-            f"- **未重训前瞻预测 Top-{sweep.top_k} 平均命中率（Recall@{sweep.top_k}）**：`{mean_recall:.2f}%`\n"
+            f"- **前瞻预测 Top-{sweep.top_k} 平均重合率（Recall@{sweep.top_k}）**：`{mean_recall:.2f}%`\n"
             f"- **相邻 Token 同层专家自然复用率**：`{mean_temp:.2f}%`\n"
         )
         if sweep.per_layer_recall:
@@ -308,10 +350,13 @@ def write_csv(runs: List[RunMetrics], csv_path: Path) -> None:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "name", "device", "direct_io", "transfer", "stage",
-        "bank", "window", "prefetch_k", "window_bind_failed",
-        "dec_hits", "dec_misses", "prefill_tps", "decode_tps",
-        "tpot_ms", "n_decode_tokens", "miss", "bytes_mib",
-        "pread_ms", "h2d_ms", "pfread", "pfskip", "pfhit", "pfpub", "peak_mem_mib",
+        "bank", "window", "prefetch_k", "commit_span", "wave_kb", "window_bind_failed",
+        "dec_hits", "dec_joins", "dec_misses", "seeded",
+        "prefill_tps", "decode_tps", "tpot_ms", "n_decode_tokens",
+        "wait_a_us", "wave_a_us", "wait_b_us",
+        "miss", "bytes_mib", "pread_ms", "h2d_ms",
+        "pfread", "pfskip", "dup_reads", "pfhit", "pfpub",
+        "majflt_decode", "peak_mem_mib",
     ]
     with csv_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)

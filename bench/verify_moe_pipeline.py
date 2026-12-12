@@ -27,7 +27,19 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-COMPLETION_BIN = REPO_ROOT / "build" / "bin" / "llama-completion"
+
+
+def _discover_completion_bin() -> Path:
+    if env_bin := os.environ.get("LLAMA_COMPLETION_BIN"):
+        return Path(env_bin)
+    for bdir in ("build-cuda", "build"):
+        cand = REPO_ROOT / bdir / "bin" / "llama-completion"
+        if cand.exists():
+            return cand
+    return REPO_ROOT / "build" / "bin" / "llama-completion"
+
+
+COMPLETION_BIN = _discover_completion_bin()
 
 # GGUF v3 & GGML 常量
 GGUF_MAGIC = b"GGUF"

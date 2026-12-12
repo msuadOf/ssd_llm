@@ -45,6 +45,9 @@ cmake -B "${BUILD_DIR}" -S "${REPO_ROOT}" \
 
 cmake --build "${BUILD_DIR}" --target llama-quantize llama-completion llama-cli llama-bench llama-perplexity -j "$(nproc)"
 
+echo "=== [2.5/5] 执行 CUDA 硬件端到端回归测试 (bench/verify_moe_pipeline.py) ==="
+LLAMA_COMPLETION_BIN="${BUILD_DIR}/bin/llama-completion" python3 "${REPO_ROOT}/bench/verify_moe_pipeline.py"
+
 echo "=== [3/5] 准备 .les.gguf 模型（优先从 Google Drive 缓存暂存至本地高速 SSD） ==="
 if [[ -z "${MODEL_INPUT}" ]]; then
     LOCAL_MODEL="/content/${LES_FILENAME}"
@@ -55,7 +58,6 @@ if [[ -z "${MODEL_INPUT}" ]]; then
         --drive-root "${DRIVE_ROOT}"
     MODEL_PATH="${LOCAL_MODEL}"
 elif [[ "${MODEL_INPUT}" == /content/drive/* ]]; then
-    # 防坑保护：绝不能直接在 Google Drive FUSE 网络挂载盘上跑 --direct-io / O_DIRECT！
     LOCAL_MODEL="/content/$(basename "${MODEL_INPUT}")"
     if [[ ! -f "${LOCAL_MODEL}" ]]; then
         echo "检测到云盘模型路径，正在拷贝至本地 ext4 SSD (${LOCAL_MODEL}) ..."
@@ -69,10 +71,9 @@ fi
 OUT_DIR="/content/bench_out_${STAMP}_${GIT_SHA}"
 mkdir -p "${OUT_DIR}"
 
-echo "=== [4/5] 运行诚实 Direct I/O (O_DIRECT) + CUDA 受限显存槽位矩阵 ==="
+echo "=== [4/5] 运行诚实 Direct I/O (O_DIRECT) + CUDA WP1+WP2 消融评测矩阵 ==="
 echo "模型文件: ${MODEL_PATH}"
 echo "输出目录: ${OUT_DIR}"
-echo "强制开启: LLAMA_MOE_F_NOCACHE=1 --direct-io"
 
 run_slot_case() {
     local label="$1"
@@ -80,6 +81,7 @@ run_slot_case() {
     local win="$3"
     local lookahead="$4"
     local sweep_path="${5:-}"
+    shift 5 || true
 
     local pf_on="1"
     if [[ "${lookahead}" -le 0 ]]; then
@@ -87,32 +89,37 @@ run_slot_case() {
     fi
 
     echo ""
-    echo ">>> 测试配置 [${label}] bank=${bank} decode_window=${win} lookahead_prefetch=${pf_on} depth=${lookahead}"
+    echo ">>> 测试配置 [${label}] bank=${bank} decode_window=${win} lookahead_prefetch=${pf_on} depth=${lookahead} extra=$*"
     local log_file="${OUT_DIR}/${label}.log"
-    LLAMA_MOE_F_NOCACHE=1 \
-    LLAMA_MOE_IO_THREADS="${IO_THREADS}" \
-    LLAMA_MOE_DECODE_WINDOW="${win}" \
-    LLAMA_MOE_LOOKAHEAD_PREFETCH="${pf_on}" \
-    LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH="${lookahead}" \
-    LLAMA_MOE_SWEEP="${sweep_path}" \
-    "${BUILD_DIR}/bin/llama-completion" \
-        -m "${MODEL_PATH}" \
-        -ngl 999 \
-        --direct-io \
-        --moe-slot-bank "${bank}" \
-        -p "${PROMPT}" \
-        -n "${N_PREDICT}" \
-        --temp 0 \
-        -no-cnv 2>&1 | tee "${log_file}"
+    env \
+        LLAMA_MOE_F_NOCACHE=1 \
+        LLAMA_MOE_IO_THREADS="${IO_THREADS}" \
+        LLAMA_MOE_DECODE_WINDOW="${win}" \
+        LLAMA_MOE_LOOKAHEAD_PREFETCH="${pf_on}" \
+        LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH="${lookahead}" \
+        LLAMA_MOE_PROFILE_STAGES=1 \
+        LLAMA_MOE_PROFILE_CSV="${OUT_DIR}/${label}_stages.csv" \
+        LLAMA_MOE_SWEEP="${sweep_path}" \
+        "$@" \
+        "${BUILD_DIR}/bin/llama-completion" \
+            -m "${MODEL_PATH}" \
+            -ngl 999 \
+            --direct-io \
+            --moe-slot-bank "${bank}" \
+            -p "${PROMPT}" \
+            -n "${N_PREDICT}" \
+            --temp 0 \
+            -no-cnv 2>&1 | tee "${log_file}"
     echo "[bench_meta] GPU=${GPU_SHORT} GIT_COMMIT=${GIT_SHA}" >> "${log_file}"
 }
 
-run_slot_case "01_B1_win16_la0" 128 16 0
-run_slot_case "02_B1_win24_la0" 128 24 0
-run_slot_case "03_B1_win32_la0" 128 32 0
-run_slot_case "04_B2_win16_la8" 128 16 8
-run_slot_case "05_B2_win24_la8" 128 24 8 "${OUT_DIR}/sweep_win24_la8.txt"
-run_slot_case "06_B2_win32_la8" 128 32 8
+run_slot_case "01_B1_lru_noseed_win24" 128 24 0 "" LLAMA_MOE_CACHE_POLICY=lru LLAMA_MOE_PREFILL_SEED=0
+run_slot_case "02_B1_lfu_seed_win24"   128 24 0 ""
+run_slot_case "03_B1_lfu_seed_win32"   128 32 0 ""
+run_slot_case "04_B2_subpipe_win24_la8_kb0" 128 24 8 "${OUT_DIR}/sweep_win24_la8.txt" LLAMA_MOE_MATMUL_SPLIT=0
+run_slot_case "05_B2_subpipe_win24_la8_kb2" 128 24 8 "" LLAMA_MOE_MATMUL_SPLIT=2
+run_slot_case "06_Commit2_untrained_win24_kb0" 128 24 8 "" LLAMA_MOE_COMMIT_SPAN=2 LLAMA_MOE_LAYER_WINDOWS=0:32,1:32 LLAMA_MOE_MATMUL_SPLIT=0
+run_slot_case "07_Commit2_untrained_win24_kb2" 128 24 8 "" LLAMA_MOE_COMMIT_SPAN=2 LLAMA_MOE_LAYER_WINDOWS=0:32,1:32 LLAMA_MOE_MATMUL_SPLIT=2
 
 if [[ "${RUN_G0_ORACLE:-0}" == "1" ]]; then
     echo ""
@@ -120,7 +127,6 @@ if [[ "${RUN_G0_ORACLE:-0}" == "1" ]]; then
     "${BUILD_DIR}/bin/llama-completion" \
         -m "${MODEL_PATH}" \
         -ngl 999 \
-        --moe-slot-bank 0 \
         -p "${PROMPT}" \
         -n "${N_PREDICT}" \
         --temp 0 \
