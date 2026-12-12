@@ -19,40 +19,78 @@
 # ==============================================================================
 set -euo pipefail
 
-GPU_TARGET="L4"
+GPU_TARGET="${GPU_TARGET:-L4}"
+HIGH_MEM=0
 REUSE_SESSION=""
 STOP_AFTER="auto"
+LES_FILENAME="${LES_FILENAME:-Qwen3.6-35B-A3B-q4k.les.gguf}"
+DRIVE_ROOT="${SSD_LLM_DRIVE_DIR:-/content/drive/MyDrive/ssd_llm}"
+RCLONE_REMOTE="${SSD_LLM_RCLONE_REMOTE:-gdrive:ssd_llm}"
+N_PREDICT="${N_PREDICT:-128}"
+IO_THREADS="${LLAMA_MOE_IO_THREADS:-4}"
+BUILD_JOBS="${BUILD_JOBS:-6}"
+SLOT_BANK="${SLOT_BANK:-128}"
+WIN_BASE="${WIN_BASE:-24}"
+WIN_LARGE="${WIN_LARGE:-32}"
+LA_DEPTH="${LA_DEPTH:-8}"
+SKEW_WINDOWS="${SKEW_WINDOWS:-0:32,1:32}"
+
+usage() {
+    cat <<'USAGE'
+用法: bash scripts/colab_cli_baseline.sh [选项]
+
+硬件与会话选项:
+  --gpu <T4|L4|A100|G4|H100>   目标 GPU 类型 (默认: L4；兼容直接传位置参数 L4/T4)
+  --high-mem                   申请高内存实例形态 (例如 Pro+ 的 T4 --high-mem 51GB 内存)
+  -s, --session <name>         指定/复用 Colab 会话名
+  --stop-after                 跑完自动释放实例
+  --keep-alive                 跑完保留实例在线
+  --build-jobs <int>           远端 CUDA 编译线程上限 (默认: 6)
+
+模型、槽位与评测参数 (换卡或换模型直接传参):
+  --les-file <filename>        云盘/本地目标 .les.gguf 文件名 (默认: Qwen3.6-35B-A3B-q4k.les.gguf)
+  --slot-bank <int>            专家槽位池总槽数 (默认: 128)
+  --window <int>               主测解码窗口大小 (默认: 24)
+  --window-large <int>         对比大窗口大小 (默认: 32)
+  --lookahead <int>            前瞻预取槽数 (默认: 8)
+  --skew-windows <spec>        跨层倾斜窗口配置 (默认: 0:32,1:32)
+  --io-threads <int>           异步读盘线程数 (默认: 4)
+  --n-predict <int>            解码生成 Token 数 (默认: 128)
+  --drive-root <dir>           挂载云盘目录 (默认: /content/drive/MyDrive/ssd_llm)
+  --rclone-remote <remote:dir> rclone 云盘路径 (默认: gdrive:ssd_llm)
+  --skip-git-push              跳过启动前自动 git push
+  -h, --help                   打印本帮助信息
+USAGE
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        L4|A100|T4|G4|H100|V100)
-            GPU_TARGET="$1"
-            shift
-            ;;
-        --session|-s)
-            REUSE_SESSION="$2"
-            shift 2
-            ;;
-        --stop-after)
-            STOP_AFTER="1"
-            shift
-            ;;
-        --keep-alive)
-            STOP_AFTER="0"
-            shift
-            ;;
+        L4|A100|T4|G4|H100|V100|l4|a100|t4|g4|h100)
+            GPU_TARGET="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"; shift ;;
+        --gpu)           GPU_TARGET="$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')"; shift 2 ;;
+        --high-mem)      HIGH_MEM=1; shift ;;
+        --session|-s)    REUSE_SESSION="$2"; shift 2 ;;
+        --stop-after)    STOP_AFTER="1"; shift ;;
+        --keep-alive)    STOP_AFTER="0"; shift ;;
+        --build-jobs)    BUILD_JOBS="$2"; shift 2 ;;
+        --les-file)      LES_FILENAME="$2"; shift 2 ;;
+        --slot-bank)     SLOT_BANK="$2"; shift 2 ;;
+        --window)        WIN_BASE="$2"; shift 2 ;;
+        --window-large)  WIN_LARGE="$2"; shift 2 ;;
+        --lookahead)     LA_DEPTH="$2"; shift 2 ;;
+        --skew-windows)  SKEW_WINDOWS="$2"; shift 2 ;;
+        --io-threads)    IO_THREADS="$2"; shift 2 ;;
+        --n-predict)     N_PREDICT="$2"; shift 2 ;;
+        --drive-root)    DRIVE_ROOT="$2"; shift 2 ;;
+        --rclone-remote) RCLONE_REMOTE="$2"; shift 2 ;;
+        --skip-git-push) SKIP_GIT_PUSH="1"; shift ;;
+        -h|--help)       usage; exit 0 ;;
         *)
-            echo "未知参数: $1" >&2
-            echo "用法: bash scripts/colab_cli_baseline.sh [L4|A100|T4|G4] [--session <已挂载会话名>] [--stop-after|--keep-alive]" >&2
+            echo "未知参数: $1 (使用 --help 查看全部可用选项)" >&2
             exit 1
             ;;
     esac
 done
-
-LES_FILENAME="${LES_FILENAME:-Qwen3.6-35B-A3B-q4k.les.gguf}"
-DRIVE_ROOT="${SSD_LLM_DRIVE_DIR:-/content/drive/MyDrive/ssd_llm}"
-N_PREDICT="${N_PREDICT:-128}"
-IO_THREADS="${LLAMA_MOE_IO_THREADS:-4}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -136,7 +174,11 @@ echo "=== [2/5] 检查 Colab CU 余额并准备会话 (${BENCH_SESSION}) ==="
 "${COLAB_BIN}" usage
 
 if [[ -z "${REUSE_SESSION}" ]]; then
-    "${COLAB_BIN}" new -s "${BENCH_SESSION}" --gpu "${GPU_TARGET}"
+    NEW_ARGS=(-s "${BENCH_SESSION}" --gpu "${GPU_TARGET}")
+    if [[ "${HIGH_MEM}" == "1" ]]; then
+        NEW_ARGS+=(--high-mem)
+    fi
+    "${COLAB_BIN}" new "${NEW_ARGS[@]}"
     ACTIVE_EPHEMERAL=1
     if [[ -t 0 && "${MOUNT_DRIVE:-1}" == "1" ]]; then
         echo "检测到交互式终端，正在挂载 Google Drive (/content/drive) 以复用/归档云盘模型与结果 ..."
@@ -234,7 +276,7 @@ if not cache_hit:
     subprocess.run([
         "cmake", "--build", str(cuda_build),
         "--target", *bin_targets,
-        "-j", str(min(6, os.cpu_count() or 4)),
+        "-j", str(min(int("${BUILD_JOBS}"), os.cpu_count() or 4)),
     ], check=True)
     subprocess.run([
         sys.executable, str(REPO_DIR / "scripts" / "colab_bin_cache.py"), "save",
@@ -339,23 +381,28 @@ if gpu_total_mib >= model_mib + 3500:
 else:
     print(f"[Remote] 跳过 G0 全显存常驻 ({gpu_name} {gpu_total_mib:.0f} MiB < ~{model_mib+3500:.0f} MiB)", flush=True)
 
-# WP1+WP2 逐项消融对比：
-run_case("01_B1_lru_noseed_win24", bank=128, win=24, lookahead=0,
-         extra_env={"LLAMA_MOE_CACHE_POLICY": "lru", "LLAMA_MOE_PREFILL_SEED": "0"})
-run_case("02_B1_lfu_seed_win24", bank=128, win=24, lookahead=0)
-run_case("03_B1_lfu_seed_win32", bank=128, win=32, lookahead=0)
+SLOT_BANK = int("${SLOT_BANK}")
+WIN_BASE  = int("${WIN_BASE}")
+WIN_LARGE = int("${WIN_LARGE}")
+LA_DEPTH  = int("${LA_DEPTH}")
+SKEW_WIN  = "${SKEW_WINDOWS}"
 
-sweep_p = str(OUT_DIR / "sweep_win24_la8.txt")
-run_case("04_B2_subpipe_win24_la8_kb0", bank=128, win=24, lookahead=8, sweep_file=sweep_p,
+# WP1+WP2 逐项消融对比（全部由 CLI Flag 参数化驱动）：
+run_case(f"01_B1_lru_noseed_win{WIN_BASE}", bank=SLOT_BANK, win=WIN_BASE, lookahead=0,
+         extra_env={"LLAMA_MOE_CACHE_POLICY": "lru", "LLAMA_MOE_PREFILL_SEED": "0"})
+run_case(f"02_B1_lfu_seed_win{WIN_BASE}", bank=SLOT_BANK, win=WIN_BASE, lookahead=0)
+run_case(f"03_B1_lfu_seed_win{WIN_LARGE}", bank=SLOT_BANK, win=WIN_LARGE, lookahead=0)
+
+sweep_p = str(OUT_DIR / f"sweep_win{WIN_BASE}_la{LA_DEPTH}.txt")
+run_case(f"04_B2_subpipe_win{WIN_BASE}_la{LA_DEPTH}_kb0", bank=SLOT_BANK, win=WIN_BASE, lookahead=LA_DEPTH, sweep_file=sweep_p,
          extra_env={"LLAMA_MOE_MATMUL_SPLIT": "0"})
-run_case("05_B2_subpipe_win24_la8_kb2", bank=128, win=24, lookahead=8,
+run_case(f"05_B2_subpipe_win{WIN_BASE}_la{LA_DEPTH}_kb2", bank=SLOT_BANK, win=WIN_BASE, lookahead=LA_DEPTH,
          extra_env={"LLAMA_MOE_MATMUL_SPLIT": "2"})
 
-skew_win = "0:32,1:32"
-run_case("06_Commit2_untrained_win24_kb0", bank=128, win=24, lookahead=8,
-         extra_env={"LLAMA_MOE_COMMIT_SPAN": "2", "LLAMA_MOE_LAYER_WINDOWS": skew_win, "LLAMA_MOE_MATMUL_SPLIT": "0"})
-run_case("07_Commit2_untrained_win24_kb2", bank=128, win=24, lookahead=8,
-         extra_env={"LLAMA_MOE_COMMIT_SPAN": "2", "LLAMA_MOE_LAYER_WINDOWS": skew_win, "LLAMA_MOE_MATMUL_SPLIT": "2"})
+run_case(f"06_Commit2_untrained_win{WIN_BASE}_kb0", bank=SLOT_BANK, win=WIN_BASE, lookahead=LA_DEPTH,
+         extra_env={"LLAMA_MOE_COMMIT_SPAN": "2", "LLAMA_MOE_LAYER_WINDOWS": SKEW_WIN, "LLAMA_MOE_MATMUL_SPLIT": "0"})
+run_case(f"07_Commit2_untrained_win{WIN_BASE}_kb2", bank=SLOT_BANK, win=WIN_BASE, lookahead=LA_DEPTH,
+         extra_env={"LLAMA_MOE_COMMIT_SPAN": "2", "LLAMA_MOE_LAYER_WINDOWS": SKEW_WIN, "LLAMA_MOE_MATMUL_SPLIT": "2"})
 
 subprocess.run([
     sys.executable, str(REPO_DIR / "bench" / "parse_les_logs.py"), str(OUT_DIR),

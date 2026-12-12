@@ -291,6 +291,7 @@ def main() -> int:
         args.model,
         torch_dtype=dtype_map[args.dtype],
         device_map=args.device_map,
+        low_cpu_mem_usage=True,
         trust_remote_code=args.trust_remote_code,
     )
     run_stage_b_training(
