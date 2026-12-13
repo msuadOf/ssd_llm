@@ -1449,6 +1449,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     fw_probe_guard fw_guard(fw_probe, fw_probe_sync, moe_slots.get(), sched.get(),
                             (int) ubatch.n_tokens, (int) gtype);
 
+    if (mctx && mctx->needs_sync_before_apply()) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;

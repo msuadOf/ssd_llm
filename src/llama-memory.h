@@ -57,6 +57,9 @@ struct llama_memory_context_i {
     // return false on failure
     virtual bool apply() = 0;
 
+    // return true if backend scheduler must synchronize previous async ubatch before apply() mutates sliding KV buffers
+    virtual bool needs_sync_before_apply() const { return false; }
+
     // get the current ubatch
     virtual const llama_ubatch & get_ubatch() const = 0;
 

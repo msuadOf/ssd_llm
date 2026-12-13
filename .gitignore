@@ -181,6 +181,7 @@ tools/omni/**/*.plan
 train/data/
 train/outputs/
 train/checkpoints/
+/checkpoints/
 bench/results/*
 !bench/results/.gitkeep
 build-*/

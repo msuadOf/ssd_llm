@@ -2476,6 +2476,11 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->get_kq_mask();
 
     ggml_tensor * q = q_cur;
+    if (auto * kv_ssd = mctx_cur->get_kv_ssd(); kv_ssd && kv_ssd->has_layer(il)) {
+        q = kv_ssd->build_gate_node(ctx0, q, il);
+        cb(q, "kv_ssd_gate_q", il);
+        ggml_build_forward_expand(gf, q);
+    }
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
@@ -3311,14 +3316,15 @@ ggml_tensor * ggml_top_k_mask(ggml_context * ctx, ggml_tensor * mask, ggml_tenso
 }
 
 ggml_tensor * llama_mul_mat_hadamard(ggml_context * ctx0, ggml_tensor * x, const ggml_tensor & rot) {
-    // x is [head_dim, n_head, n_tokens]; rot is [head_dim, head_dim].
-    // Flatten the leading axes so one matmul covers every head, then reshape back.
-    const int64_t head_dim = x->ne[0];
-    const int64_t n_rows   = ggml_nelements(x) / head_dim;
+    // x is [head_dim, n_head, n_tokens]; rot is [n_rot_blk, n_rot_blk] where n_rot_blk divides head_dim.
+    const int64_t n      = rot.ne[0];
+    const int64_t n_rows = ggml_nelements(x) / n;
 
-    GGML_ASSERT(rot.ne[0] == head_dim && rot.ne[1] == head_dim && "hadamard: head dim mismatch");
+    GGML_ASSERT(rot.ne[1] == n && ggml_nelements(x) % n == 0 && "hadamard: dim mismatch");
 
-    ggml_tensor * x_2d = ggml_reshape_2d(ctx0, x, head_dim, n_rows);
+    ggml_tensor * x_2d = ggml_is_contiguous(x)
+        ? ggml_reshape_2d(ctx0, x, n, n_rows)
+        : ggml_cont_2d   (ctx0, x, n, n_rows);
 
     // rot is symmetric, so no transpose is needed; ggml_mul_mat contracts rot->ne[0]
     ggml_tensor * res = ggml_mul_mat(ctx0, &const_cast<ggml_tensor &>(rot), x_2d);

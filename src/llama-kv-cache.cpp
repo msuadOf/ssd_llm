@@ -152,13 +152,21 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    const bool is_mla = hparams.is_mla();
+    if (!hparams.no_alloc && llama_kv_ssd_runtime::enabled_from_env() &&
+        n_stream == 1 && swa_type == LLAMA_SWA_TYPE_NONE && !is_mla) {
+        v_trans = false;
+        this->v_trans = false;
+        kv_ssd = std::make_unique<llama_kv_ssd_runtime>(
+            model, hparams, kv_size, llama_kv_ssd_runtime::max_ubatch_from_env());
+    }
+    const uint32_t phys_kv_size = kv_ssd ? kv_ssd->phys_kv_size() : kv_size;
+
     // [TAG_V_CACHE_VARIABLE]
     if (v_trans && hparams.is_n_embd_v_gqa_variable()) {
         LLAMA_LOG_WARN("%s: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to %d\n",
                 __func__, hparams.n_embd_v_gqa_max());
     }
-
-    const bool is_mla = hparams.is_mla();
 
     for (uint32_t il = 0; il < hparams.n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -208,8 +216,8 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, phys_kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, phys_kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_k_l%d", il);
         has_v && ggml_format_name(v, "cache_v_l%d", il);
@@ -218,8 +226,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, phys_kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, phys_kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -272,14 +280,27 @@ llama_kv_cache::llama_kv_cache(
         ctxs_bufs.emplace_back(std::move(ctx), buf);
     }
 
+    if (kv_ssd) {
+        for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+            kv_ssd->bind_layer((int32_t) layers[ikv].il, (int32_t) ikv, layers[ikv].k, layers[ikv].v);
+        }
+        kv_ssd->finalize_setup();
+    }
+
     {
         const size_t memory_size_k = size_k_bytes();
         const size_t memory_size_v = size_v_bytes();
 
-        LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
-                (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
+        const float total_kv_mib = (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f);
+        LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u phys / %6u virtual cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
+                total_kv_mib, phys_kv_size, kv_size, (int) layers.size(), n_seq_max, n_stream,
                 ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+        if (const char * prof_env = getenv("LLAMA_MOE_PROFILE_STAGES"); prof_env && prof_env[0] != '0') {
+            fprintf(stderr, "llama_kv_cache: size = %7.2f MiB (%6u phys / %6u virtual cells, %3d layers)\n",
+                    total_kv_mib, phys_kv_size, kv_size, (int) layers.size());
+            fflush(stderr);
+        }
     }
 
     const char * LLAMA_ATTN_ROT_DISABLE = getenv("LLAMA_ATTN_ROT_DISABLE");
@@ -337,6 +358,10 @@ void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
+    }
+
+    if (kv_ssd) {
+        kv_ssd->clear();
     }
 
     if (data) {
@@ -404,6 +429,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 head = new_head;
             }
         }
+    }
+
+    if (kv_ssd) {
+        kv_ssd->on_seq_rm(seq_id, p0, p1);
     }
 
     return true;
@@ -1094,6 +1123,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    if (kv_ssd) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1108,6 +1140,10 @@ uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 
     return cells.size();
+}
+
+uint32_t llama_kv_cache::get_phys_size() const {
+    return kv_ssd ? kv_ssd->phys_kv_size() : get_size();
 }
 
 uint32_t llama_kv_cache::get_n_stream() const {
@@ -1133,6 +1169,10 @@ ggml_type llama_kv_cache::type_v() const {
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+    if (kv_ssd) {
+        return kv_ssd->phys_kv_size();
+    }
+
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
@@ -1153,7 +1193,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * k = layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
+    const uint64_t kv_size      = get_phys_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
@@ -1173,7 +1213,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     auto * v = layers[ikv].v;
 
-    const uint64_t kv_size      = get_size();
+    const uint64_t kv_size      = get_phys_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
 
     // [TAG_V_CACHE_VARIABLE]
@@ -1222,7 +1262,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     const int64_t n_stream = k->ne[2];
 
     if (n_stream > 1) {
-        const int64_t kv_size = get_size();
+        const int64_t kv_size = get_phys_size();
 
         assert(n_embd_gqa == k->ne[0]);
         assert(kv_size    == k->ne[1]);
@@ -1258,7 +1298,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
         v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
 
         if (n_stream > 1) {
-            const int64_t kv_size = get_size();
+            const int64_t kv_size = get_phys_size();
 
             assert(n_embd_gqa == v->ne[0]);
             assert(kv_size    == v->ne[1]);
@@ -1365,8 +1405,15 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
 
+    if (kv_ssd) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            data[i] = kv_ssd->map_logical_pos_to_phys(ubatch->pos[i]);
+        }
+        return;
+    }
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const int64_t offs = sinfo.strm[s]*get_size();
+        const int64_t offs = sinfo.strm[s]*get_phys_size();
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
             data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -1381,9 +1428,16 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
 
+    if (kv_ssd) {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            data[i] = kv_ssd->map_logical_pos_to_phys(ubatch->pos[i]);
+        }
+        return;
+    }
+
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            const int64_t offs = sinfo.strm[s]*get_size();
+            const int64_t offs = sinfo.strm[s]*get_phys_size();
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
                 data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -1391,7 +1445,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
         }
     } else {
         // note: the V cache is transposed when not using flash attention
-        const int64_t kv_size = get_size();
+        const int64_t kv_size = get_phys_size();
 
         const int64_t n_embd_v_gqa = hparams.n_embd_v_gqa_max();
 
@@ -1628,6 +1682,16 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     const uint32_t n_tokens = ubatch->n_tokens;
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+
+    if (kv_ssd) {
+        GGML_ASSERT(dst->ne[0] == (int64_t) kv_ssd->phys_kv_size());
+        if (dst->type == GGML_TYPE_F16) {
+            kv_ssd->fill_kq_mask_f16((ggml_fp16_t *) dst->data, ubatch, causal_attn);
+        } else {
+            kv_ssd->fill_kq_mask_f32((float *) dst->data, ubatch, causal_attn);
+        }
+        return;
+    }
 
     const int64_t n_kv     = dst->ne[0];
     const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
@@ -2034,6 +2098,10 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 }
 
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    if (kv_ssd) {
+        kv_ssd->state_write(io);
+        return;
+    }
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
@@ -2252,6 +2320,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 }
 
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+    if (kv_ssd) {
+        return kv_ssd->state_read(io);
+    }
     auto & cells = v_cells[strm];
 
     uint32_t v_trans;
@@ -2427,7 +2498,7 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+    n_kv = kv->get_phys_size();
 
     const uint32_t n_stream = kv->get_n_stream();
 
@@ -2470,6 +2541,13 @@ bool llama_kv_cache_context::next() {
     return true;
 }
 
+bool llama_kv_cache_context::needs_sync_before_apply() const {
+    if (!kv || !kv->get_kv_ssd() || ubatches.empty() || i_cur >= ubatches.size()) {
+        return false;
+    }
+    return kv->get_kv_ssd()->needs_sync_on_ubatch(ubatches[i_cur]);
+}
+
 bool llama_kv_cache_context::apply() {
     assert(!llama_memory_status_is_fail(status));
 
@@ -2481,6 +2559,9 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    if (auto * ssd = kv->get_kv_ssd()) {
+        ssd->prepare_ubatch(ubatches[i_cur]);
+    }
     n_kv = kv->get_n_kv(sinfos[i_cur]);
 
     return true;

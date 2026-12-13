@@ -248,6 +248,10 @@ bool llama_memory_hybrid_context::next() {
     return true;
 }
 
+bool llama_memory_hybrid_context::needs_sync_before_apply() const {
+    return ctx_attn && ctx_attn->needs_sync_before_apply();
+}
+
 bool llama_memory_hybrid_context::apply() {
     assert(!llama_memory_status_is_fail(status));
 

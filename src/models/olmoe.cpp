@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-kv-cache.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
 
@@ -25,6 +26,9 @@ void llama_model_olmoe::load_arch_tensors(llama_model_loader & ml) {
         return (int64_t) layer_c[(size_t) moe_idx] + k_pf;
     };
     const int64_t prefill_cap = moe_slot_bank_size();
+    const char * pp_env = getenv("LLAMA_MOE_PREFILL_PINGPONG");
+    const bool pf_pingpong = moe_slot_bank_enabled() && !(pp_env && pp_env[0] == '0') && (prefill_cap >= (int64_t) n_expert);
+    const int64_t pf_banks = pf_pingpong ? 2 : 1;
 
     const llm_tensor fam_ids[4] = {
         LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
@@ -46,8 +50,9 @@ void llama_model_olmoe::load_arch_tensors(llama_model_loader & ml) {
             for (int il : kv.second) {
                 group_total += width_of(il);
             }
+            const int64_t grp_pf = (kv.second.size() > 1 ? pf_banks : 1) * prefill_cap;
             group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                dec_enabled ? (prefill_cap + group_total) : prefill_cap;
+                dec_enabled ? (grp_pf + group_total) : grp_pf;
         }
     }
     auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
@@ -176,10 +181,14 @@ void llama_model_olmoe::load_arch_tensors(llama_model_loader & ml) {
                 resident += ggml_nbytes(base);
                 n_grp++;
 
+                const int64_t grp_pf_banks = (members.size() > 1) ? pf_banks : 1;
                 for (size_t j = 1; j < members.size(); ++j) {
                     ggml_tensor * t = layers[members[j]].*fams[fi].pf;
                     if (t) {
                         ml.alias_expert_slot_tensor(t, base);
+                        if (grp_pf_banks == 2 && (members[j] & 1) == 1) {
+                            t->view_offs = (size_t) prefill_cap * e->bytes_per_expert;
+                        }
                     }
                 }
                 for (size_t j = 0; j < members.size(); ++j) {
@@ -187,13 +196,14 @@ void llama_model_olmoe::load_arch_tensors(llama_model_loader & ml) {
                     if (j == 0) {
                         const std::string orig = ggml_get_name(base);
                         ggml_set_name(base, (orig + ".base").c_str());
+                        const int64_t pf0_off = (grp_pf_banks == 2 && (members[0] & 1) == 1) ? prefill_cap : 0;
                         L.*fams[fi].pf = ml.window_expert_slot_tensor(
-                            orig.c_str(), base, 0, prefill_cap, e->bytes_per_expert);
+                            orig.c_str(), base, pf0_off, prefill_cap, e->bytes_per_expert);
                     }
                     n_win++;
                     if (dec_enabled) {
                         const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
-                        int64_t off = prefill_cap;
+                        int64_t off = grp_pf_banks * prefill_cap;
                         for (size_t k2 = 0; k2 < j; ++k2) {
                             off += width_of(members[k2]);
                         }
@@ -228,6 +238,7 @@ llama_model_olmoe::graph::graph(const llama_model & model, const llm_graph_param
     ggml_tensor * inp_pos = build_inp_pos();
     auto * inp_attn = build_attn_inp_kv();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
+    llama_kv_ssd_runtime * kv_ssd = (inp_attn && inp_attn->mctx) ? inp_attn->mctx->get_kv_ssd() : nullptr;
 
     const int commit_s = model.moe_commit_span();
     const bool commit_prefill = []() {
@@ -319,6 +330,31 @@ llama_model_olmoe::graph::graph(const llama_model & model, const llm_graph_param
         }
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
         cb(ffn_inp, "ffn_inp", il);
+
+        // 同源 l - S pre-MoE 提前检索与 P0 SSD-KV 预取（复用常驻小头 attn_norm + wq + attn_q_norm + RoPE，零新增参数）
+        if (kv_ssd && ubatch.n_tokens == 1 && kv_ssd->commit_span() > 0) {
+            const int kv_tgt = il + kv_ssd->commit_span();
+            if (kv_tgt < n_layer && kv_ssd->has_layer(kv_tgt) && model.layers[kv_tgt].wq != nullptr) {
+                const auto & KVL = model.layers[kv_tgt];
+                ggml_tensor * q_la_in = build_norm(ffn_inp, KVL.attn_norm, NULL, LLM_NORM_RMS, il);
+                ggml_tensor * Q_la = build_lora_mm(KVL.wq, q_la_in, KVL.wq_s);
+                if (KVL.attn_q_norm) {
+                    Q_la = build_norm(Q_la, KVL.attn_q_norm, NULL, LLM_NORM_RMS, il);
+                }
+                Q_la = ggml_reshape_3d(ctx0, Q_la, n_embd_head, n_head, n_tokens);
+                Q_la = ggml_rope_ext(
+                        ctx0, Q_la, inp_pos, nullptr,
+                        n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                        ext_factor, attn_factor, beta_fast, beta_slow);
+                if (inp_attn && inp_attn->self_k_rot) {
+                    Q_la = llama_mul_mat_hadamard(ctx0, Q_la, *inp_attn->self_k_rot);
+                }
+                if (ggml_tensor * la_node = kv_ssd->build_lookahead_node(ctx0, Q_la, il, kv_tgt)) {
+                    cb(la_node, "kv_ssd_commit_la", il);
+                    ggml_build_forward_expand(gf, la_node);
+                }
+            }
+        }
 
         // MoE branch
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);

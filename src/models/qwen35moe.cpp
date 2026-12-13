@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-experts.h"
 #include "llama-moe-slot.h"
@@ -82,6 +83,9 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
         return (int64_t) layer_c[(size_t) moe_idx] + k_pf;
     };
     const int64_t prefill_cap = moe_slot_bank_size();
+    const char * pp_env = getenv("LLAMA_MOE_PREFILL_PINGPONG");
+    const bool pf_pingpong = moe_slot_bank_enabled() && !(pp_env && pp_env[0] == '0') && (prefill_cap >= (int64_t) n_expert);
+    const int64_t pf_banks = pf_pingpong ? 2 : 1;
 
     const llm_tensor fam_ids[4] = {
         LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
@@ -108,8 +112,9 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
             for (int il : kv.second) {
                 group_total += width_of(il);
             }
+            const int64_t grp_pf = (kv.second.size() > 1 ? pf_banks : 1) * prefill_cap;
             group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                dec_enabled ? (prefill_cap + group_total) : prefill_cap;
+                dec_enabled ? (grp_pf + group_total) : grp_pf;
         }
     }
     auto slots_for = [&](const LLM_TN_IMPL & name) -> int64_t {
@@ -351,10 +356,14 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
 
                 // 组内非组长的张量先转成 base 的 view —— 不这么做它们会真的分配内存，
                 // RAM 会变成「每组 base + 组内层数 × prefill 容量」。
+                const int64_t grp_pf_banks = (members.size() > 1) ? pf_banks : 1;
                 for (size_t j = 1; j < members.size(); ++j) {
                     ggml_tensor * t = layers[members[j]].*fams[fi].pf;
                     if (t) {
                         ml.alias_expert_slot_tensor(t, base);
+                        if (grp_pf_banks == 2 && (members[j] & 1) == 1) {
+                            t->view_offs = (size_t) prefill_cap * e->bytes_per_expert;
+                        }
                     }
                 }
 
@@ -365,16 +374,15 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
                     if (j == 0) {
                         const std::string orig = ggml_get_name(base);
                         ggml_set_name(base, (orig + ".base").c_str());
+                        const int64_t pf0_off = (grp_pf_banks == 2 && (members[0] & 1) == 1) ? prefill_cap : 0;
                         L.*fams[fi].pf = ml.window_expert_slot_tensor(
-                            orig.c_str(), base, 0, prefill_cap, e->bytes_per_expert);
+                            orig.c_str(), base, pf0_off, prefill_cap, e->bytes_per_expert);
                     }
                     n_win++;
                     if (dec_enabled) {
                         const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
                         // 偏移 = prefill 段之后 + 组内**前面各层**宽度之和
-                        // （各层宽度可能不同）。prefill 段固定占 [0, prefill_cap)，
-                        // 与 decode 段物理隔离，见上面布局说明。
-                        int64_t off = prefill_cap;
+                        int64_t off = grp_pf_banks * prefill_cap;
                         for (size_t k2 = 0; k2 < j; ++k2) {
                             off += width_of(members[k2]);
                         }
@@ -420,6 +428,8 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
     cb(inpL, "model.input_embed", -1);
 
     auto * inp = build_inp_mem_hybrid();
+    auto * inp_attn_kv = inp ? inp->get_attn() : nullptr;
+    llama_kv_ssd_runtime * kv_ssd = (inp_attn_kv && inp_attn_kv->mctx) ? inp_attn_kv->mctx->get_kv_ssd() : nullptr;
 
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
@@ -495,6 +505,33 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
 
         // Save the tensor before post-attention norm for residual connection
         ggml_tensor * ffn_residual = cur;
+
+        // 同源 l - S pre-MoE 提前检索与 P0 SSD-KV 预取（仅当 kv_tgt 为 10 个全注意力 KV 层之一时触发）
+        if (kv_ssd && ubatch.n_tokens == 1 && kv_ssd->commit_span() > 0) {
+            const int kv_tgt = il + kv_ssd->commit_span();
+            if (kv_tgt < n_transformer_layers && kv_ssd->has_layer(kv_tgt) && model.layers[kv_tgt].wq != nullptr) {
+                const auto & KVL = model.layers[kv_tgt];
+                ggml_tensor * q_la_in = build_norm(ffn_residual, KVL.attn_norm, nullptr, LLM_NORM_RMS, il);
+                ggml_tensor * Q_la_full = build_lora_mm(KVL.wq, q_la_in, KVL.wq_s);
+                ggml_tensor * Q_la = ggml_view_3d(ctx0, Q_la_full, n_embd_head, n_head, n_tokens,
+                    ggml_element_size(Q_la_full) * n_embd_head * 2,
+                    ggml_element_size(Q_la_full) * n_embd_head * 2 * n_head, 0);
+                if (KVL.attn_q_norm) {
+                    Q_la = build_norm(Q_la, KVL.attn_q_norm, nullptr, LLM_NORM_RMS, il);
+                }
+                Q_la = ggml_rope_multi(
+                    ctx0, Q_la, inp_pos, nullptr,
+                    n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                    ext_factor, attn_factor, beta_fast, beta_slow);
+                if (inp_attn_kv && inp_attn_kv->self_k_rot) {
+                    Q_la = llama_mul_mat_hadamard(ctx0, Q_la, *inp_attn_kv->self_k_rot);
+                }
+                if (ggml_tensor * la_node = kv_ssd->build_lookahead_node(ctx0, Q_la, il, kv_tgt)) {
+                    cb(la_node, "kv_ssd_commit_la", il);
+                    ggml_build_forward_expand(gf, la_node);
+                }
+            }
+        }
 
         // Post-attention norm
         ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);

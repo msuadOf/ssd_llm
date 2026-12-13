@@ -3,7 +3,10 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-ssd.h"
 #include "llama-memory.h"
+
+#include <memory>
 
 #include <unordered_map>
 #include <vector>
@@ -192,8 +195,11 @@ public:
     // llama_kv_cache specific API
     //
 
-    uint32_t get_size()     const;
-    uint32_t get_n_stream() const;
+    uint32_t get_size()      const;
+    uint32_t get_phys_size() const;
+    uint32_t get_n_stream()  const;
+
+    llama_kv_ssd_runtime * get_kv_ssd() const { return kv_ssd.get(); }
 
     bool get_has_shift() const;
 
@@ -318,6 +324,9 @@ private:
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
+    // MFlashKV 式 SSD 直通历史 KV 存储与跨层 P0 预取运行时（默认关闭，LLAMA_KV_SSD=1 激活）
+    std::unique_ptr<llama_kv_ssd_runtime> kv_ssd;
+
     size_t total_size() const;
 
     size_t size_k_bytes() const;
@@ -385,6 +394,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    bool needs_sync_before_apply() const override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
@@ -394,6 +404,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    llama_kv_ssd_runtime * get_kv_ssd() const { return kv ? kv->get_kv_ssd() : nullptr; }
 
     ggml_type type_k() const;
     ggml_type type_v() const;

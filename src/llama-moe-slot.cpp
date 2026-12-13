@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "llama-impl.h"
+#include "llama-kv-ssd.h"
 #include "llama-model.h"
 #include "llama-moe-experts.h"
 
@@ -249,6 +250,7 @@ struct llama_moe_slot_runtime::impl {
         bool enabled = false;
         bool pack_ok = false;
         bool uma_addressable = true;
+        int prefill_bank_id = 0;
         int32_t window_start = 0;
         int32_t window_width = 0;
         size_t pack_base = 0;
@@ -273,6 +275,8 @@ struct llama_moe_slot_runtime::impl {
         std::vector<slot_status> slot_state;
         std::vector<uint64_t>    slot_gen;
         std::vector<uint64_t>    slot_pin_step;
+        std::vector<uint8_t>     slot_static_pin;
+        int32_t                  pinned_hot_count = 0;
         std::vector<uint32_t>    slot_freq;
         std::vector<uint64_t>    slot_age;
         std::vector<int32_t>     expert_to_slot;
@@ -1013,6 +1017,7 @@ struct llama_moe_slot_runtime::impl {
     bool    lookahead_on    = false;
     bool    prefetch_unified = true;
     int32_t matmul_split = 0;
+    int32_t pin_hot_per_layer = 0;
     bool    was_window   = false;
 
     std::vector<int32_t> layer_width;
@@ -1020,6 +1025,8 @@ struct llama_moe_slot_runtime::impl {
     std::mutex pred_mtx;
 
     std::atomic<bool> want_nocache{false};
+    bool prefill_pingpong = false;
+    int  prefill_bank_owner[2] = { -1, -1 };
     int last_moe_layer  = -1;
     int first_moe_layer = -1;
     uint64_t n_prefill_ubatch = 0;
@@ -1206,6 +1213,11 @@ struct llama_moe_slot_runtime::impl {
                 moe_log("wave-a/b: 启用零回读同步置换 + 双水位门控（Wave-B 尾波宽度 K_B=%d, permute=%s）",
                         (int) matmul_split, permute_ready_enabled() ? "on" : "off");
             }
+            const char * ph = std::getenv("LLAMA_MOE_PIN_HOT");
+            pin_hot_per_layer = ph ? std::max(0, std::min(64, std::atoi(ph))) : 0;
+            if (pin_hot_per_layer > 0) {
+                moe_log("pin-hot: 每层静态常驻钉住最多 %d 个高频热专家（零驱逐保护）", (int) pin_hot_per_layer);
+            }
         }
 
         if (decode_window > 0) {
@@ -1314,10 +1326,28 @@ struct llama_moe_slot_runtime::impl {
 
         prof.init();
 
-        moe_log("init pack=%s layers=%d/%d bank=%d shared=%s experts=%d io_threads=%d commit_span=%d "
+        {
+            bool pp_ok = shared_bank && (n_enabled >= 2) && (n_slots >= n_expert);
+            int prev_b = -1;
+            for (size_t il = 0; il < layers.size() && pp_ok; ++il) {
+                if (!layers[il].enabled || layers[il].bindings.empty()) {
+                    continue;
+                }
+                const int b = (layers[il].bindings[0].tensor && layers[il].bindings[0].tensor->view_offs > 0) ? 1 : 0;
+                layers[il].prefill_bank_id = b;
+                if (b == prev_b) {
+                    pp_ok = false;
+                }
+                prev_b = b;
+            }
+            prefill_pingpong = pp_ok;
+        }
+
+        moe_log("init pack=%s layers=%d/%d bank=%d shared=%s(pingpong=%s) experts=%d io_threads=%d commit_span=%d "
                 "lookahead=%s(depth=%d) stride0=%zu transport=%s stage=%s park_window=%s",
             n_pack_ok == n_enabled && n_enabled > 0 ? "on" : (n_pack_ok > 0 ? "partial" : "off"),
             n_pack_ok, n_enabled, (int) n_slots, shared_bank ? "on" : "off",
+            prefill_pingpong ? "on" : "off",
             (int) n_expert, les_io_threads(), (int) commit_s,
             lookahead_on ? "on" : "off", (int) lookahead_depth, stride0,
             transport->name(), transport->stage_desc(),
@@ -1325,6 +1355,10 @@ struct llama_moe_slot_runtime::impl {
 
         sweep_init();
         prewarm_init();
+        if (prefill_pingpong && lookahead_on && prefill_seed_limit() > 0 && first_moe_layer >= 0) {
+            submit_prefill_layer_prefetch(first_moe_layer);
+            transport->drain();
+        }
     }
 
     ~impl() {
@@ -1363,6 +1397,8 @@ struct llama_moe_slot_runtime::impl {
         st.slot_state.assign(n, slot_status::kFree);
         st.slot_gen.assign(n, 0);
         st.slot_pin_step.assign(n, 0);
+        st.slot_static_pin.assign(n, 0);
+        st.pinned_hot_count = 0;
         st.slot_freq.assign(n, 0);
         st.slot_age.assign(n, 0);
         if (!st.expert_to_slot.empty()) {
@@ -1381,6 +1417,7 @@ struct llama_moe_slot_runtime::impl {
             st.slot_state.resize(n, slot_status::kFree);
             st.slot_gen.resize(n, 0);
             st.slot_pin_step.resize(n, 0);
+            st.slot_static_pin.resize(n, 0);
             st.slot_freq.resize(n, 0);
             st.slot_age.resize(n, 0);
         }
@@ -1390,6 +1427,8 @@ struct llama_moe_slot_runtime::impl {
         std::fill(st.slot_to_expert.begin(), st.slot_to_expert.end(), kSlotUnmapped);
         std::fill(st.slot_state.begin(), st.slot_state.end(), slot_status::kFree);
         std::fill(st.slot_pin_step.begin(), st.slot_pin_step.end(), 0);
+        std::fill(st.slot_static_pin.begin(), st.slot_static_pin.end(), 0);
+        st.pinned_hot_count = 0;
         std::fill(st.slot_freq.begin(), st.slot_freq.end(), 0);
         std::fill(st.slot_age.begin(), st.slot_age.end(), 0);
         std::fill(st.expert_to_slot.begin(), st.expert_to_slot.end(), kSlotUnmapped);
@@ -1680,21 +1719,32 @@ struct llama_moe_slot_runtime::impl {
         io_bytes_all.fetch_add(total, std::memory_order_relaxed);
         io_calls_all.fetch_add(1, std::memory_order_relaxed);
 
+        auto & arb = llama_ssd_io_arbiter::instance();
+        const size_t slice_lim = arb.edf_enabled() ? arb.moe_slice_bytes() : 0;
+
         size_t done = 0;
         while (done < total) {
+            arb.yield_or_help_p0();
             struct iovec cur_iov[8];
             int cn = 0;
             size_t skip = done;
-            for (int i = 0; i < niov; ++i) {
+            // 按需动态 EDF 切片：仅当 P0 高优队列在途非空时切分大块 P1 读以消除 HoL 阻塞；P0 空闲时零额外系统调用满跨度直读
+            const size_t active_slice = (slice_lim > 0 && arb.p0_pending() > 0) ? slice_lim : 0;
+            size_t budget = active_slice > 0 ? active_slice : (total - done);
+            for (int i = 0; i < niov && budget > 0; ++i) {
                 if (skip >= iov[i].iov_len) {
                     skip -= iov[i].iov_len;
                     continue;
                 }
+                const size_t avail = iov[i].iov_len - skip;
+                const size_t take  = std::min(avail, budget);
                 cur_iov[cn].iov_base = (uint8_t *) iov[i].iov_base + skip;
-                cur_iov[cn].iov_len  = iov[i].iov_len - skip;
+                cur_iov[cn].iov_len  = take;
+                budget -= take;
                 skip = 0;
                 cn++;
             }
+            arb.on_p1_slice();
 #ifdef _WIN32
             std::lock_guard<std::mutex> lock(io_mutex);
             if (_lseeki64(fd, (int64_t) (offset + done), SEEK_SET) < 0) {
@@ -1725,17 +1775,24 @@ struct llama_moe_slot_runtime::impl {
         io_bytes_all.fetch_add(logical_bytes, std::memory_order_relaxed);
         io_calls_all.fetch_add(1, std::memory_order_relaxed);
 
+        auto & arb = llama_ssd_io_arbiter::instance();
+        const size_t slice_lim = arb.edf_enabled() ? arb.moe_slice_bytes() : 0;
+
         auto do_pread = [&](int active_fd, size_t target_len, size_t must_have, bool allow_fallback) -> bool {
             size_t done = 0;
             while (done < target_len) {
+                arb.yield_or_help_p0();
+                const size_t active_slice = (slice_lim > 0 && arb.p0_pending() > 0) ? slice_lim : 0;
+                const size_t chunk = (active_slice > 0) ? std::min(target_len - done, active_slice) : (target_len - done);
+                arb.on_p1_slice();
 #ifdef _WIN32
                 std::lock_guard<std::mutex> lock(io_mutex);
                 if (_lseeki64(active_fd, (int64_t) (offset + done), SEEK_SET) < 0) {
                     throw std::runtime_error("failed to seek MoE experts");
                 }
-                const ssize_t result = _read(active_fd, dst + done, (unsigned int) (target_len - done));
+                const ssize_t result = _read(active_fd, dst + done, (unsigned int) chunk);
 #else
-                const ssize_t result = pread(active_fd, dst + done, target_len - done, (off_t) (offset + done));
+                const ssize_t result = pread(active_fd, dst + done, chunk, (off_t) (offset + done));
 #endif
                 if (result < 0 && errno == EINTR) {
                     continue;
@@ -2056,6 +2113,9 @@ struct llama_moe_slot_runtime::impl {
                     continue;
                 }
                 if (respect_keep_and_pin) {
+                    if ((size_t) cand < st.slot_static_pin.size() && st.slot_static_pin[(size_t) cand]) {
+                        continue; // 常驻小头高频热专家静态钉住保护
+                    }
                     if (st.slot_pin_step[(size_t) cand] >= cur_pin_floor) {
                         continue;
                     }
@@ -2350,6 +2410,9 @@ struct llama_moe_slot_runtime::impl {
         std::fill(st.prefill_tail_freq.begin(), st.prefill_tail_freq.end(), 0);
         clear_layer_cache_locked(st);
 
+        const int32_t w_il = st.window_width > 0 ? st.window_width : (decode_window + prefetch_slots);
+        const int32_t pin_cap = std::min<int32_t>(
+            pin_hot_per_layer, std::max<int32_t>(0, w_il - (int32_t) model.hparams.n_expert_used - 2));
         size_t promoted = 0;
         for (size_t i = 0; i < staged.size(); ++i) {
             const int32_t e = staged[i];
@@ -2363,6 +2426,10 @@ struct llama_moe_slot_runtime::impl {
                 st.slot_gen[(size_t) dst_slot]       = ++st.io_gen;
                 st.slot_freq[(size_t) dst_slot]      = kLfuInitBoost + freqs[(size_t) e] * 64u;
                 st.slot_age[(size_t) dst_slot]       = ++st.age;
+                if (st.pinned_hot_count < pin_cap) {
+                    st.slot_static_pin[(size_t) dst_slot] = 1;
+                    st.pinned_hot_count++;
+                }
                 promoted++;
             }
         }
@@ -2529,6 +2596,13 @@ struct llama_moe_slot_runtime::impl {
                     st.slot_gen[(size_t) p.slot]         = ++st.io_gen;
                     st.slot_freq[(size_t) p.slot]        = kLfuInitBoost * 2;
                     st.slot_age[(size_t) p.slot]         = ++st.age;
+                    const int32_t w_il = st.window_width > 0 ? st.window_width : (decode_window + prefetch_slots);
+                    const int32_t pin_cap = std::min<int32_t>(
+                        pin_hot_per_layer, std::max<int32_t>(0, w_il - (int32_t) model.hparams.n_expert_used - 2));
+                    if (st.pinned_hot_count < pin_cap) {
+                        st.slot_static_pin[(size_t) p.slot] = 1;
+                        st.pinned_hot_count++;
+                    }
                 }
             };
             if ((int) p.layer == cur_layer) {
@@ -2756,6 +2830,8 @@ struct llama_moe_slot_runtime::impl {
                 clear_layer_cache_locked(st);
             }
         }
+        prefill_bank_owner[0] = -1;
+        prefill_bank_owner[1] = -1;
         was_window = false;
         parked.store(true, std::memory_order_release);
         moe_log("park expert memory: %d metal buffer(s)", n_ok);
@@ -2777,6 +2853,53 @@ struct llama_moe_slot_runtime::impl {
         }
         parked.store(false, std::memory_order_release);
         moe_log("unparked expert memory");
+    }
+
+    // Prefill 奇偶层乒乓双缓冲顺序流预取：在 GPU 执行当前层 MoE FFN + 下一层 Attention 期间，
+    // 将下一层的全量专家以连续磁盘偏移顺序（0..n_expert-1）并发读入另一侧独立 Prefill Bank。
+    void submit_prefill_layer_prefetch(int target_layer) {
+        if (!prefill_pingpong || !lookahead_on || target_layer < 0 || target_layer >= (int) layers.size()) {
+            return;
+        }
+        auto & tgt = layers[(size_t) target_layer];
+        if (!tgt.enabled) {
+            return;
+        }
+        const int bank_id = tgt.prefill_bank_id;
+        const int prev_owner = prefill_bank_owner[bank_id];
+        if (prev_owner == target_layer) {
+            return;
+        }
+        if (prev_owner >= 0 && prev_owner < (int) layers.size()) {
+            auto & old_st = layers[(size_t) prev_owner];
+            std::lock_guard<std::mutex> olk(old_st.mutex);
+            clear_layer_cache_locked(old_st);
+        }
+        prefill_bank_owner[bank_id] = target_layer;
+
+        const int32_t cap = std::min<int32_t>(n_expert, n_slots);
+        std::vector<expert_load_req> reqs;
+        reqs.reserve((size_t) cap);
+        {
+            std::lock_guard<std::mutex> lk(tgt.mutex);
+            clear_layer_cache_locked(tgt);
+            for (int32_t e = 0; e < cap; ++e) {
+                const uint64_t gen = ++tgt.io_gen;
+                tgt.slot_to_expert[(size_t) e] = e;
+                tgt.expert_to_slot[(size_t) e] = e;
+                tgt.slot_state[(size_t) e]     = slot_status::kInFlight;
+                tgt.slot_gen[(size_t) e]       = gen;
+                tgt.slot_pin_step[(size_t) e]  = 0;
+                tgt.slot_freq[(size_t) e]      = kLfuInitBoost;
+                tgt.slot_age[(size_t) e]       = ++tgt.age;
+                reqs.push_back({ target_layer, e, e, gen, /*window_mode=*/false, /*urgent=*/false });
+            }
+        }
+        for (const auto & r : reqs) {
+            transport->submit_load(r, [this](const expert_load_result & res) {
+                on_expert_io_complete(res, /*from_prefetch=*/false);
+            });
+        }
     }
 };
 
@@ -2932,7 +3055,7 @@ void llama_moe_slot_runtime::set_lookahead_pred(ggml_tensor * pred_ids, int targ
 
 ggml_tensor * llama_moe_slot_runtime::build_lookahead_only(
         ggml_context * ctx, ggml_tensor * pred, int target_layer) {
-    if (!pimpl->lookahead_on || !pred || !uses_layer(target_layer)) {
+    if (!pimpl->lookahead_on || !pred || pred->ne[1] > 1 || !uses_layer(target_layer)) {
         return nullptr;
     }
     return ggml_map_custom1(ctx, pred, map_custom_lookahead_only, 1,
@@ -3074,6 +3197,8 @@ void llama_moe_slot_runtime::process(
     // ── Prefill -> Decode 阶段切换：排空在途任务、执行零 I/O 尾部种子提升并建立缺页审计基线 ──
     if (window_mode && !pimpl->was_window) {
         pimpl->transport->drain();
+        pimpl->prefill_bank_owner[0] = -1;
+        pimpl->prefill_bank_owner[1] = -1;
         pimpl->majflt_at_decode_start = current_majflt();
         pimpl->majflt_decode_delta.store(0, std::memory_order_relaxed);
 
@@ -3105,6 +3230,8 @@ void llama_moe_slot_runtime::process(
         }
     } else if (!window_mode && pimpl->was_window) {
         pimpl->transport->drain();
+        pimpl->prefill_bank_owner[0] = -1;
+        pimpl->prefill_bank_owner[1] = -1;
         for (auto & st : pimpl->layers) {
             if (st.enabled) {
                 std::lock_guard<std::mutex> lk(st.mutex);
@@ -3200,7 +3327,21 @@ void llama_moe_slot_runtime::process(
         std::unique_lock<std::mutex> lk(state.mutex);
 
         if (pimpl->shared_bank && !window_mode) {
-            llama_moe_slot_runtime::impl::clear_layer_cache_locked(state);
+            if (pimpl->prefill_pingpong) {
+                const int b = state.prefill_bank_id;
+                const int prev_owner = pimpl->prefill_bank_owner[b];
+                if (prev_owner != layer) {
+                    if (prev_owner >= 0 && prev_owner < (int) pimpl->layers.size()) {
+                        auto & old_st = pimpl->layers[(size_t) prev_owner];
+                        std::lock_guard<std::mutex> olk(old_st.mutex);
+                        llama_moe_slot_runtime::impl::clear_layer_cache_locked(old_st);
+                    }
+                    llama_moe_slot_runtime::impl::clear_layer_cache_locked(state);
+                    pimpl->prefill_bank_owner[b] = layer;
+                }
+            } else {
+                llama_moe_slot_runtime::impl::clear_layer_cache_locked(state);
+            }
         }
         if (!window_mode) {
             pimpl->record_prefill_tail_locked(state, experts.data(), n_used, n_rows);
@@ -3243,6 +3384,16 @@ void llama_moe_slot_runtime::process(
                     counted_unique[(size_t) e] = 1;
                     if (st_code == slot_status::kReady) {
                         layer_ready_hits++;
+                        if (window_mode && decode && pimpl->pin_hot_per_layer > 0 &&
+                            !state.slot_static_pin[(size_t) s] &&
+                            state.slot_freq[(size_t) s] >= kLfuInitBoost + 2 * kLfuHitBoost) {
+                            const int32_t pin_cap = std::min<int32_t>(
+                                pimpl->pin_hot_per_layer, std::max<int32_t>(0, (alloc_hi - alloc_lo) - n_used - 2));
+                            if (state.pinned_hot_count < pin_cap) {
+                                state.slot_static_pin[(size_t) s] = 1;
+                                state.pinned_hot_count++;
+                            }
+                        }
                     } else {
                         layer_inflight_join++;
                     }
@@ -3346,6 +3497,20 @@ void llama_moe_slot_runtime::process(
         state.wave_b_tickets = std::move(wave_b_wait);
         state.watermark      = wave_b_split ? (2 * cur_seq + 1) : (2 * cur_seq + 2);
         state.wave_a_launch_ns = now_ns();
+    }
+
+    // 本层 Prefill Bank 已就绪并将交由 GPU 执行大微批 MoE FFN (n_rows >= 512)，立即异步预取下一层全量专家至另一侧空闲 Ping-Pong Bank
+    if (!window_mode && n_rows >= 512 && pimpl->prefill_pingpong && pimpl->lookahead_on) {
+        int next_il = -1;
+        for (int cand = layer + 1; cand <= pimpl->last_moe_layer; ++cand) {
+            if (pimpl->layers[(size_t) cand].enabled) {
+                next_il = cand;
+                break;
+            }
+        }
+        if (next_il >= 0 && pimpl->layers[(size_t) next_il].prefill_bank_id != state.prefill_bank_id) {
+            pimpl->submit_prefill_layer_prefetch(next_il);
+        }
     }
 
     const int64_t t_after_wait = now_ns();
